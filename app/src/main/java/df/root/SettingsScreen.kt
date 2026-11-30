@@ -35,7 +35,10 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * "Start at Boot" enabled state; grant/module state lives in KernelSU itself.
  */
 @Composable
-fun SettingsScreen() {
+fun SettingsScreen(
+    testOffsetEnabled: Boolean,
+    onToggleTestOffset: (Boolean) -> Unit,
+) {
     val context = LocalContext.current
 
     var bootStart by remember { mutableStateOf(isBootReceiverEnabled(context)) }
@@ -62,6 +65,18 @@ fun SettingsScreen() {
                 bootStart = checked
                 setBootReceiverEnabled(context, checked)
             }
+        }
+
+        SmallTitle("測試")
+
+        Card(modifier = Modifier.padding(horizontal = 16.dp)) {
+            SettingSwitchRow(
+                icon = DfIcons.Settings,
+                title = "套用不同型號偏移",
+                summary = "開啟後，使用其他型號偏移可能導致手機重啟，慎用",
+                checked = testOffsetEnabled,
+                onCheckedChange = onToggleTestOffset,
+            )
         }
 
         SmallTitle("關於")

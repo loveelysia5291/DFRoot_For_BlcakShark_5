@@ -43,6 +43,10 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
     private var managerStatus by mutableStateOf(ExploitRunner.MGR_OK)
     private var managerVersion by mutableStateOf("")
     private var output by mutableStateOf("")
+    private var testOffsetEnabled by mutableStateOf(false)
+    private var selectedOffsetModel by mutableStateOf(ExploitRunner.DEFAULT_OFFSET_MODEL)
+    private var selectedOffsetVersion by mutableStateOf(ExploitRunner.DEFAULT_OFFSET_VERSION)
+    private var deviceSupported by mutableStateOf(true)
     private val logBuilder = StringBuilder()
 
     /* ----------------------------------------------------------- lifecycle -- */
@@ -50,6 +54,13 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        testOffsetEnabled = ExploitRunner.isTestOffsetEnabled(this)
+        selectedOffsetModel = ExploitRunner.getSelectedOffsetModel(this)
+        selectedOffsetVersion = ExploitRunner.getSelectedOffsetVersion(this)
+        if (OffsetCatalog.versionsFor(selectedOffsetModel).none { it == selectedOffsetVersion }) {
+            selectedOffsetVersion = OffsetCatalog.latestVersionFor(selectedOffsetModel)
+        }
+        deviceSupported = !ExploitRunner.isKernel419() || ExploitRunner.isSupported419Device()
         refreshSuManagers()
         updateRunButton()
 
@@ -67,10 +78,29 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
                     managerStatus = managerStatus,
                     managerVersion = managerVersion,
                     output = output,
+                    testOffsetEnabled = testOffsetEnabled,
+                    selectedOffsetModel = selectedOffsetModel,
+                    selectedOffsetVersion = selectedOffsetVersion,
+                    deviceSupported = deviceSupported,
                 ),
                 onLaunchRoot = { startRoot() },
                 onOpenManager = { ExploitRunner.openManager(this, this) },
                 onSelectSuManager = { pkg -> onSelectSuManager(pkg) },
+                onToggleTestOffset = { enabled ->
+                    testOffsetEnabled = enabled
+                    ExploitRunner.setTestOffsetEnabled(this, enabled)
+                    updateRunButton()
+                },
+                onSelectOffsetModel = { model ->
+                    selectedOffsetModel = model
+                    val latest = OffsetCatalog.latestVersionFor(model)
+                    selectedOffsetVersion = latest
+                    ExploitRunner.setSelectedOffset(this, model, latest)
+                },
+                onSelectOffsetVersion = { version ->
+                    selectedOffsetVersion = version
+                    ExploitRunner.setSelectedOffset(this, selectedOffsetModel, version)
+                },
                 onClearLog = {
                     logBuilder.setLength(0)
                     output = ""
@@ -180,6 +210,10 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
     private fun startRoot() {
         // Single-flight guard: the runner must not be entered twice.
         if (running) return
+        if (ExploitRunner.isKernel419() && !testOffsetEnabled && !ExploitRunner.isSupported419Device()) {
+            Toast.makeText(this, "暫不支持此設備", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (selectedSuManager == null) {
             Toast.makeText(this, "請先選擇 KernelSU 管理器", Toast.LENGTH_SHORT).show()
             return
@@ -240,6 +274,8 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
         hooked = File("/proc/dfroot_su").exists()
         rooted = ExploitRunner.isDeployedThisBoot()
         managerAvailable = selectedSuManager != null || ExploitRunner.managerPackage() != null
+        deviceSupported = !ExploitRunner.isKernel419() || ExploitRunner.isSupported419Device()
+        testOffsetEnabled = ExploitRunner.isTestOffsetEnabled(this)
 
         // Version gate only applies to the 4.19 non-GKI build; GKI keeps its
         // own manager selection flow untouched.
@@ -255,6 +291,8 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
         status = when {
             hooked -> "Hook 運作中（部署進行中）"
             rooted -> "KernelSU 已啟用，無需再次執行"
+            ExploitRunner.isKernel419() && !deviceSupported && !testOffsetEnabled ->
+                "暫不支持此設備"
             else -> "KernelSU ${ExploitRunner.displayVersion(this)}｜核心：" +
                 System.getProperty("os.version", "?")
         }

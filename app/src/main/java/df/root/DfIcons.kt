@@ -86,6 +86,16 @@ object DfIcons {
             }
         }
     }
+
+    val ArrowDown: ImageVector by lazy {
+        build("DfRoot.ArrowDown") {
+            stroke {
+                moveTo(6f, 9f)
+                lineTo(12f, 15f)
+                lineTo(18f, 9f)
+            }
+        }
+    }
 }
 
 private fun build(name: String, block: ImageVector.Builder.() -> Unit): ImageVector =

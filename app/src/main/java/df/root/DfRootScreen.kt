@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -43,8 +44,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Button
@@ -71,6 +75,27 @@ data class SuManagerItem(
     val label: String,
 )
 
+@Immutable
+data class OffsetModelSpec(
+    val model: String,
+    val versions: List<String>,
+)
+
+object OffsetCatalog {
+    val models: List<OffsetModelSpec> = listOf(
+        OffsetModelSpec(
+            model = "PAR-H0",
+            versions = listOf("PTRT2206200OS00MP1"),
+        ),
+    )
+
+    fun versionsFor(model: String): List<String> =
+        models.firstOrNull { it.model == model }?.versions ?: emptyList()
+
+    fun latestVersionFor(model: String): String =
+        versionsFor(model).firstOrNull() ?: ExploitRunner.DEFAULT_OFFSET_VERSION
+}
+
 /** Everything the Compose tree renders; owned by [MainActivity]. */
 @Immutable
 data class DfRootUiState(
@@ -87,6 +112,10 @@ data class DfRootUiState(
     /** Human-readable actual manager version, shown when mismatched. */
     val managerVersion: String = "",
     val output: String = "",
+    val testOffsetEnabled: Boolean = false,
+    val selectedOffsetModel: String = ExploitRunner.DEFAULT_OFFSET_MODEL,
+    val selectedOffsetVersion: String = ExploitRunner.DEFAULT_OFFSET_VERSION,
+    val deviceSupported: Boolean = true,
 )
 
 @Composable
@@ -95,6 +124,9 @@ fun DfRootApp(
     onLaunchRoot: () -> Unit,
     onOpenManager: () -> Unit,
     onSelectSuManager: (String) -> Unit,
+    onToggleTestOffset: (Boolean) -> Unit,
+    onSelectOffsetModel: (String) -> Unit,
+    onSelectOffsetVersion: (String) -> Unit,
     onClearLog: () -> Unit,
 ) {
     val dark = isSystemInDarkTheme()
@@ -104,6 +136,9 @@ fun DfRootApp(
             onLaunchRoot = onLaunchRoot,
             onOpenManager = onOpenManager,
             onSelectSuManager = onSelectSuManager,
+            onToggleTestOffset = onToggleTestOffset,
+            onSelectOffsetModel = onSelectOffsetModel,
+            onSelectOffsetVersion = onSelectOffsetVersion,
             onClearLog = onClearLog,
         )
     }
@@ -116,6 +151,9 @@ private fun DfRootContent(
     onLaunchRoot: () -> Unit,
     onOpenManager: () -> Unit,
     onSelectSuManager: (String) -> Unit,
+    onToggleTestOffset: (Boolean) -> Unit,
+    onSelectOffsetModel: (String) -> Unit,
+    onSelectOffsetVersion: (String) -> Unit,
     onClearLog: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -168,10 +206,15 @@ private fun DfRootContent(
                     onLaunchRoot = onLaunchRoot,
                     onOpenManager = onOpenManager,
                     onSelectSuManager = onSelectSuManager,
+                    onSelectOffsetModel = onSelectOffsetModel,
+                    onSelectOffsetVersion = onSelectOffsetVersion,
                     onClearLog = onClearLog,
                 )
 
-                else -> SettingsScreen()
+                else -> SettingsScreen(
+                    testOffsetEnabled = state.testOffsetEnabled,
+                    onToggleTestOffset = onToggleTestOffset,
+                )
             }
         }
     }
@@ -185,9 +228,14 @@ private fun HomeScreen(
     onLaunchRoot: () -> Unit,
     onOpenManager: () -> Unit,
     onSelectSuManager: (String) -> Unit,
+    onSelectOffsetModel: (String) -> Unit,
+    onSelectOffsetVersion: (String) -> Unit,
     onClearLog: () -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
+
+    val k419 = ExploitRunner.isKernel419()
+    val unsupported419 = k419 && !state.deviceSupported && !state.testOffsetEnabled
 
     val isSuccess = state.rooted
     val isFailed = !state.running && !state.hooked && !state.rooted &&
@@ -210,12 +258,13 @@ private fun HomeScreen(
         isFailed -> "注入失敗"
         state.hooked -> "部署進行中"
         state.running -> "部署中"
+        unsupported419 -> "暫不支持此設備"
         else -> "尚未部署"
     }
 
     val statusColor = when {
         isSuccess -> Color(0xFF4CAF50)
-        isFailed -> Color(0xFFE53935)
+        isFailed || unsupported419 -> Color(0xFFE53935)
         state.running || state.hooked -> colors.primary
         else -> colors.onSurface
     }
@@ -232,15 +281,15 @@ private fun HomeScreen(
         )
     }
 
-    val k419 = ExploitRunner.isKernel419()
     val managerOk = !k419 || state.managerStatus == ExploitRunner.MGR_OK
     val managerBlockedReason = when {
+        unsupported419 -> "暫不支持此設備"
         !k419 -> null
         state.managerStatus == ExploitRunner.MGR_MISSING -> "未安裝官方管理器"
         else -> null
     }
     val rootButtonEnabled = !state.running && !state.hooked && !state.rooted &&
-            state.selectedSuManager != null && managerOk
+            !unsupported419 && state.selectedSuManager != null && managerOk
 
     BoxWithConstraints(
         modifier = Modifier.fillMaxSize(),
@@ -396,6 +445,47 @@ private fun HomeScreen(
                 }
             }
 
+            // Offset selection (when test offset toggle is enabled in Settings)
+            if (state.testOffsetEnabled) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "選擇偏移（測試）",
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = colors.onSurfaceVariantSummary,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OffsetDropdown(
+                                label = "型號",
+                                selected = state.selectedOffsetModel,
+                                options = OffsetCatalog.models.map { it.model },
+                                enabled = !state.running,
+                                onSelect = onSelectOffsetModel,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OffsetDropdown(
+                                label = "版本",
+                                selected = state.selectedOffsetVersion,
+                                options = OffsetCatalog.versionsFor(state.selectedOffsetModel),
+                                enabled = !state.running,
+                                onSelect = onSelectOffsetVersion,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
             // Primary action buttons: 啟動 Root & 開啟管理器
             if (state.managerAvailable) {
                 Row(
@@ -456,11 +546,11 @@ private fun HomeScreen(
                 }
             }
 
-            // Realtime log Card - 約佔畫面的一半 (~48%)
+            // Realtime log Card - 約佔畫面的一半 (~48%，開啟測試偏移時略縮減以保留空間)
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height((availableHeight * 0.48f).coerceAtLeast(200.dp)),
+                    .height((availableHeight * if (state.testOffsetEnabled) 0.38f else 0.48f).coerceAtLeast(160.dp)),
             ) {
                 Column(
                     modifier = Modifier
@@ -532,6 +622,114 @@ private fun HomeScreen(
                     .padding(top = 2.dp, bottom = 4.dp),
                 textAlign = TextAlign.Center,
             )
+        }
+    }
+}
+
+@Composable
+private fun OffsetDropdown(
+    label: String,
+    selected: String,
+    options: List<String>,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MiuixTheme.colorScheme
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    color = colors.surfaceVariant.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(10.dp),
+                )
+                .border(
+                    width = 1.dp,
+                    color = colors.outline.copy(alpha = 0.25f),
+                    shape = RoundedCornerShape(10.dp),
+                )
+                .clickable(enabled = enabled && options.isNotEmpty()) {
+                    expanded = true
+                }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = colors.onSurfaceVariantSummary,
+                    maxLines = 1,
+                )
+                Text(
+                    text = selected.ifEmpty { "無" },
+                    style = MiuixTheme.textStyles.body2,
+                    color = colors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = DfIcons.ArrowDown,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = colors.onSurfaceVariantSummary,
+            )
+        }
+
+        if (expanded) {
+            Popup(
+                alignment = Alignment.TopStart,
+                onDismissRequest = { expanded = false },
+                properties = PopupProperties(focusable = true),
+            ) {
+                Card(
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .border(
+                            width = 1.dp,
+                            color = colors.outline.copy(alpha = 0.2f),
+                            shape = RoundedCornerShape(12.dp),
+                        ),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    ) {
+                        options.forEach { option ->
+                            val isSelected = option == selected
+                            Row(
+                                modifier = Modifier
+                                    .clickable {
+                                        onSelect(option)
+                                        expanded = false
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = option,
+                                    style = MiuixTheme.textStyles.body2,
+                                    color = if (isSelected) colors.primary else colors.onSurface,
+                                    maxLines = 1,
+                                )
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = DfIcons.Check,
+                                        contentDescription = "已選擇",
+                                        tint = colors.primary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
