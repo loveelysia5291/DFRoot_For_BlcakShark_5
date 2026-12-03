@@ -19,6 +19,12 @@ export PATH=/debug_ramdisk:/system/xbin:/system/bin:/sbin:/vendor/bin
 export SHELL=/system/bin/sh
 
 STAGE=/data/user_de/0/df.root
+if [ "$DFROOT_DETACHED" != "1" ]; then
+    export DFROOT_DETACHED=1
+    setsid "$0" "$@" < /dev/null > /dev/null 2>&1 &
+    exit 0
+fi
+trap '' PIPE HUP
 PREFS=$STAGE/shared_prefs/dfroot.xml
 DONE_MARKER=$STAGE/deploy.done
 MIRROR_DONE=/data/local/tmp/ksu-deploy.done
@@ -201,7 +207,7 @@ else
     INSMOD=insmod
 fi
 
-if grep -q '^ksu ' /proc/modules 2>/dev/null; then
+if grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null; then
     log "ksu.ko already loaded in kernel"
     RC=0
 else
