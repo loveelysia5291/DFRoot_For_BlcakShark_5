@@ -80,49 +80,83 @@ data class SuManagerItem(
 )
 
 @Immutable
+data class OffsetVariantSpec(
+    val id: String,
+    val romVersion: String,
+    val kernel: String,
+)
+
+@Immutable
 data class OffsetModelSpec(
     val model: String,
     val label: String,
-    val kernel: String,
-    val versions: List<String>,
+    val variants: List<OffsetVariantSpec>,
 )
 
 object OffsetCatalog {
-    // 4.19 支援的三台（黑4陸 / 黑5陸 / 黑5國際）。
-    // model = Build.MODEL 比對 ID；label = 下拉顯示名；kernel = 對應 uname 4.19.113-perf-g<sha>；
-    // versions = ROM 版本標籤。PAR-A0 有兩顆 kernel：內嵌 ko 綁 gfd92（舊 baseline），實機跑 g35d。
+    // 4.19 自訂機型名單（依使用者提供）：
+    // 1. PAR-H0 | PTRT2206200OS00MP1 | 4.19.113-perf-g957c7e270183
+    // 2. PRS-A0 | PROS2210210CN00AS1 | 4.19.113-perf-g1ed58dd8e3ec
+    // 3. PAR-A0 | PTRT2210251CN00MP7 | 4.19.113-perf-g35d66f37c1f3 (最新)
+    // 4. PAR-A0 | PTRT2210251CN00MP7 | 4.19.113-perf-gfd92aff73417
     val models: List<OffsetModelSpec> = listOf(
         OffsetModelSpec(
             model = "PAR-H0",
             label = "黑5 國際版",
-            kernel = "g957c7e270183",
-            versions = listOf("PTRT2206200OS00MP1"),
-        ),
-        OffsetModelSpec(
-            model = "PAR-A0",
-            label = "黑5 陸版",
-            kernel = "gfd92aff73417 / g35d66f37c1f3",
-            versions = listOf("PTRT2210251CN00MP7"),
+            variants = listOf(
+                OffsetVariantSpec(
+                    id = "PTRT2206200OS00MP1@4.19.113-perf-g957c7e270183",
+                    romVersion = "PTRT2206200OS00MP1",
+                    kernel = "4.19.113-perf-g957c7e270183",
+                ),
+            ),
         ),
         OffsetModelSpec(
             model = "PRS-A0",
             label = "黑4 陸版",
-            kernel = "g1ed58dd8e3ec",
-            versions = listOf("PROS2210210CN00AS1"),
+            variants = listOf(
+                OffsetVariantSpec(
+                    id = "PROS2210210CN00AS1@4.19.113-perf-g1ed58dd8e3ec",
+                    romVersion = "PROS2210210CN00AS1",
+                    kernel = "4.19.113-perf-g1ed58dd8e3ec",
+                ),
+            ),
+        ),
+        OffsetModelSpec(
+            model = "PAR-A0",
+            label = "黑5 陸版",
+            variants = listOf(
+                OffsetVariantSpec(
+                    id = "PTRT2210251CN00MP7@4.19.113-perf-g35d66f37c1f3",
+                    romVersion = "PTRT2210251CN00MP7",
+                    kernel = "4.19.113-perf-g35d66f37c1f3",
+                ),
+                OffsetVariantSpec(
+                    id = "PTRT2210251CN00MP7@4.19.113-perf-gfd92aff73417",
+                    romVersion = "PTRT2210251CN00MP7",
+                    kernel = "4.19.113-perf-gfd92aff73417",
+                ),
+            ),
         ),
     )
 
-    fun versionsFor(model: String): List<String> =
-        models.firstOrNull { it.model == model }?.versions ?: emptyList()
+    fun variantsFor(model: String): List<OffsetVariantSpec> =
+        models.firstOrNull { it.model == model }?.variants ?: emptyList()
+
+    fun variantIdsFor(model: String): List<String> =
+        variantsFor(model).map { it.id }
+
+    fun findVariant(model: String, id: String): OffsetVariantSpec? =
+        variantsFor(model).firstOrNull { it.id == id }
 
     fun latestVersionFor(model: String): String =
-        versionsFor(model).firstOrNull() ?: ExploitRunner.DEFAULT_OFFSET_VERSION
+        variantsFor(model).firstOrNull()?.id ?: ExploitRunner.DEFAULT_OFFSET_VERSION
 
     fun labelFor(model: String): String =
         models.firstOrNull { it.model == model }?.label ?: model
 
-    fun kernelFor(model: String): String =
-        models.firstOrNull { it.model == model }?.kernel ?: ""
+    fun kernelSummaryFor(model: String): String =
+        variantsFor(model).joinToString(" / ") { it.kernel.substringAfter("perf-", it.kernel) }
 }
 
 /** Everything the Compose tree renders; owned by [MainActivity]. */
@@ -527,15 +561,25 @@ private fun HomeScreen(
                                 onSelect = onSelectOffsetModel,
                                 modifier = Modifier.weight(1f),
                                 display = { m -> "${OffsetCatalog.labelFor(m)} ($m)" },
-                                subDisplay = { m -> "核心：${OffsetCatalog.kernelFor(m)}" },
+                                subDisplay = { m -> "核心：${OffsetCatalog.kernelSummaryFor(m)}" },
                             )
                             OffsetDropdown(
                                 label = "版本",
                                 selected = state.selectedOffsetVersion,
-                                options = OffsetCatalog.versionsFor(state.selectedOffsetModel),
+                                options = OffsetCatalog.variantIdsFor(state.selectedOffsetModel),
                                 enabled = !state.running,
                                 onSelect = onSelectOffsetVersion,
                                 modifier = Modifier.weight(1f),
+                                display = { id ->
+                                    val v = OffsetCatalog.findVariant(state.selectedOffsetModel, id)
+                                    if (v != null) {
+                                        val tag = v.kernel.substringAfter("perf-", v.kernel)
+                                        "${v.romVersion} · ${tag.take(6)}"
+                                    } else id
+                                },
+                                subDisplay = { id ->
+                                    OffsetCatalog.findVariant(state.selectedOffsetModel, id)?.kernel ?: ""
+                                },
                             )
                         }
                     }

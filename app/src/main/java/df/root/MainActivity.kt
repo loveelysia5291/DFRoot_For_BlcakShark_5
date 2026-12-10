@@ -57,8 +57,11 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
         testOffsetEnabled = ExploitRunner.isTestOffsetEnabled(this)
         selectedOffsetModel = ExploitRunner.getSelectedOffsetModel(this)
         selectedOffsetVersion = ExploitRunner.getSelectedOffsetVersion(this)
-        if (OffsetCatalog.versionsFor(selectedOffsetModel).none { it == selectedOffsetVersion }) {
-            selectedOffsetVersion = OffsetCatalog.latestVersionFor(selectedOffsetModel)
+        if (OffsetCatalog.variantIdsFor(selectedOffsetModel).none { it == selectedOffsetVersion }) {
+            val runningKernel = System.getProperty("os.version", "")
+            val matched = OffsetCatalog.variantsFor(selectedOffsetModel)
+                .firstOrNull { it.kernel == runningKernel }?.id
+            selectedOffsetVersion = matched ?: OffsetCatalog.latestVersionFor(selectedOffsetModel)
         }
         deviceSupported = !ExploitRunner.isKernel419() || ExploitRunner.isSupported419Device()
         refreshSuManagers()
