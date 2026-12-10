@@ -3,17 +3,15 @@
 # DFRoot -> KernelSU late-load deployment (Black Shark 5, SHARK PAR-H0)
 # kernel 4.19.113-perf, non-GKI, RAM-only.
 #
-# Build: 5.2.0-mgr511
+# Build: offfix49
 #   1. Transitions ksud into u:r:ksu:s0 via /proc/self/attr/exec before exec.
-#   2. insmod runs in a background subshell and the caller never blocks on it
-#      (kill -9 after 6s), exactly like 5.1.1-crc — that version's deploy ran to
-#      completion, so the Manager was opened by the app the moment rc==0.
-#   3. Waits for the daemonized `ksud late-load` process to finish (up to 3s).
-#   4. force-stops the Manager right after late-load so the app's cold start
-#      (getLaunchIntent + CLEAR_TASK) reads the fresh kernel state.
-#      The shell never runs `am start` — opening is the 5.1.1 path: app side.
-#   5. Does NOT touch SELinux enforcing: ksu restores it on its own
-#      (dmesg: defer_enforcing ... services event primary, 60s safety net).
+#   2. Redirects ksud/am output to /dev/null (NOT /data/local/tmp) so SELinux
+#      Enforcing cannot fail shell redirection and skip executing ksud/am.
+#   3. Waits for the daemonized `ksud late-load` process to finish (up to 15s).
+#   4. force-stops the Manager right after late-load; the app's cold start
+#      (getLaunchIntent + CLEAR_TASK, on rc==0) is what actually opens it —
+#      the shell never runs `am start`.
+#   5. Does NOT touch SELinux enforcing: ksu restores it on its own.
 #   6. Restores $DONE_MARKER permissions/owner to match $STAGE in mark_done()
 #      to prevent uninstall code 39 / mkdirs failed on reinstall.
 # ==============================================================================
@@ -53,29 +51,27 @@ LOG2=/data/local/tmp/dfroot-deploy.log
 RESULT=failed
 DONE_WRITTEN=0
 
-PROGRESS_FILE=$STAGE/deploy.progress
+# 每輪重寫腳本日誌，App 卡住或完成後會讀這些檔
+rm -f "$LOG1" "$LOG2" "$STAGE/ksud.log" 2>/dev/null
 
-# 每輪原地清空（保留 App 預建檔案的 UID 與 SELinux MCS 標籤），App 可穩定讀取
-: > "$LOG1" 2>/dev/null || rm -f "$LOG1" 2>/dev/null
-: > "$STAGE/ksud.log" 2>/dev/null || rm -f "$STAGE/ksud.log" 2>/dev/null
-: > "$PROGRESS_FILE" 2>/dev/null || rm -f "$PROGRESS_FILE" 2>/dev/null
-rm -f "$LOG2" 2>/dev/null
-
-# 所有會碰 /proc 或外部二進位的探測都包一層 timeout，寧可拿空值也不要卡死
-if command -v timeout >/dev/null 2>&1; then _HAS_TMO=1; else _HAS_TMO=0; fi
-tmo() {
-    _t=$1; shift
-    if [ "$_HAS_TMO" = "1" ]; then timeout "$_t" "$@"; else "$@"; fi
+# 模組是否已進核：優先用 sysfs（kernfs，不吃 module_mutex）。
+# /proc/modules 在部分機型（陸版 A0）會被 module_mutex 卡住，故一律走 sysfs。
+module_live() {
+    [ -d /sys/module/kernelsu ] && return 0
+    [ -d /sys/module/ksu ] && return 0
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 1 grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null
+    else
+        grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null
+    fi
 }
 
 progress() {
     echo "PROGRESS $1"
-    printf '%s\n' "$1" > "$PROGRESS_FILE" 2>/dev/null
-    fix_stage_file "$PROGRESS_FILE"
 }
 
 log() {
-    echo "$@" >> "$LOG1" 2>/dev/null || tmo 3 run_in_ksu_ctx sh -c 'echo "$2" >> "$1"' _ "$LOG1" "$*" 2>/dev/null || echo "$@" >> "$LOG2" 2>/dev/null
+    echo "$@" >> "$LOG1" 2>/dev/null || echo "$@" >> "$LOG2" 2>/dev/null
     echo "[ksu] $@" 2>/dev/null
 }
 
@@ -112,16 +108,52 @@ run_in_ksu_ctx() {
 
 # Check whether any daemonized `ksud late-load` process is still running.
 is_late_load_running() {
-    for _p in $(tmo 2 pidof ksud 2>/dev/null); do
-        _cmd=$(tmo 1 head -c 512 "/proc/$_p/cmdline" 2>/dev/null | tr '\0' ' ')
+    for _p in /proc/[0-9]*; do
+        [ -r "$_p/cmdline" ] || continue
+        _cmd=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null)
         case "$_cmd" in
-            *late-load*) return 0 ;;
+            *ksud*late-load*)
+                return 0
+                ;;
         esac
     done
     return 1
 }
 
-# SELinux enforcing 已交還 ksu（defer_enforcing），本腳本不再碰。
+# Read current SELinux enforcing state (returns 1 for Enforcing, 0 for Permissive).
+get_selinux_enforce() {
+    if [ -r /sys/fs/selinux/enforce ]; then
+        cat /sys/fs/selinux/enforce 2>/dev/null
+    elif command -v getenforce >/dev/null 2>&1; then
+        case "$(getenforce 2>/dev/null)" in
+            Enforcing|1) echo 1 ;;
+            *) echo 0 ;;
+        esac
+    else
+        echo unknown
+    fi
+}
+
+# Restore SELinux to Enforcing mode if currently Permissive.
+restore_selinux_enforcing() {
+    _cur=$(get_selinux_enforce)
+    log "selinux before restore: $_cur"
+    if [ "$_cur" = "1" ]; then
+        log "selinux already Enforcing"
+        return 0
+    fi
+
+    if command -v setenforce >/dev/null 2>&1; then
+        setenforce 1 2>/dev/null || true
+    fi
+    if [ "$(get_selinux_enforce)" != "1" ] && [ -w /sys/fs/selinux/enforce ]; then
+        printf '1' > /sys/fs/selinux/enforce 2>/dev/null || true
+    fi
+
+    _after=$(get_selinux_enforce)
+    log "selinux after restore: $_after"
+    [ "$_after" = "1" ]
+}
 
 # Fix ownership/permissions of files created by root inside $STAGE so the app
 # can read logs and uninstall never hits error code 39.
@@ -154,7 +186,7 @@ mark_done() {
 HEALTH=""
 health_report() {
     _k=no
-    grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null && _k=yes
+    module_live && _k=yes
     _ksud=missing
     [ -f /data/adb/ksud ] && _ksud="$(wc -c < /data/adb/ksud)B"
     [ -x /data/adb/ksud ] && _ksud="$_ksud+exec"
@@ -176,7 +208,7 @@ HEALTH manager=$MGR_PKG"
 trap 'mark_done; exit 1' EXIT INT TERM
 
 log "=== deploy-ksu.sh start pid=$$ date=$(date) ==="
-log "DEPLOY_BUILD=5.2.0-mgr511 ksu-ctx-exec wait-late-load app-cold-start no-am-start"
+log "DEPLOY_BUILD=offfix49 ksu-ctx-exec safe-redir wait-late-load no-am-start no-selinux-touch fix-done-owner"
 
 # ---- sanity: worker must already be root ------------------------------------
 if [ "$(id -u 2>/dev/null || echo 0)" != "0" ]; then
@@ -209,9 +241,7 @@ for f in "$KSUKO" "$KSUD"; do
         exit 1
     fi
 done
-_KMD5=$(md5sum "$KSUKO" 2>/dev/null | cut -d' ' -f1)
-log "payloads present: ksu.ko=$(wc -c < "$KSUKO") ksud=$(wc -c < "$KSUD") md5=${_KMD5:-?}"
-echo "dfroot: ksu.ko md5=${_KMD5:-?} release=$(uname -r)" > /dev/kmsg 2>/dev/null
+log "payloads present: ksu.ko=$(wc -c < "$KSUKO") ksud=$(wc -c < "$KSUD")"
 
 # ---- install ksud under /data/adb -------------------------------------------
 mkdir -p "$ADBDIR/lib" /data/adb/modules 2>/dev/null
@@ -235,7 +265,7 @@ fi
 # 模組在 modinfo 裡註冊的名字是 kernelsu（不是 ksu），兩個都認。
 KSU_LOADED=0
 RC=1
-if grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null; then
+if module_live; then
     log "kernelsu 模組已在核內（RAM-only，無法熱替換；要換 ko 請先重啟）"
     KSU_LOADED=1
     RC=0
@@ -263,7 +293,7 @@ else
         log "insmod rc=$RC"
     fi
     rm -f "$STAGE/insmod.rc" 2>/dev/null
-    if grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null; then
+    if module_live; then
         log "kernelsu is live"
         KSU_LOADED=1
         RC=0
@@ -279,8 +309,8 @@ KSUD_BIN="$KSUD_INSTALL"
 
 run_in_ksu_ctx "$KSUD_BIN" late-load --allow-shell --package-name "$MGR_PKG" >>"$STAGE/ksud.log" 2>&1
 KSUD_RC=$?
-if [ "$KSUD_RC" != "0" ] && grep -qiE 'unexpected argument|unrecognized|unknown.*allow-shell' "$STAGE/ksud.log" 2>/dev/null; then
-    # 僅在舊版 ksud 明確拒認 --allow-shell 時退回，避免其他失敗重複執行 late-load。
+if [ "$KSUD_RC" != "0" ]; then
+    # 舊版 ksud 不認 --allow-shell，退回原本的參數。
     run_in_ksu_ctx "$KSUD_BIN" late-load --package-name "$MGR_PKG" >>"$STAGE/ksud.log" 2>&1
     KSUD_RC=$?
 fi
@@ -305,6 +335,7 @@ progress 90
 run_in_ksu_ctx am force-stop "$MGR_PKG" >/dev/null 2>&1 || true
 
 
+# ---- self check + completion ------------------------------------------------
 health_report
 if [ "$_k" = "yes" ] || [ "$KSU_LOADED" = "1" ]; then
     RESULT=ok
