@@ -240,7 +240,7 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
         try {
             val rc = ExploitRunner.run(createDeviceProtectedStorageContext(), this)
             val msg = when (rc) {
-                0 -> "DFRoot：成功"
+                0 -> "部署成功（KernelSU 已啟用）"
                 1 -> "DFRoot：失敗 — 部署失敗（請查看紀錄）"
                 2 -> "DFRoot：失敗 — 請檢查 logcat 與 dmesg"
                 else -> "DFRoot：失敗 — 檔案修補失敗"
@@ -289,11 +289,14 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
         } else ""
         // A successful deploy survives until the next boot, so the bar must not
         // fall back to 0% when the app is reopened.
-        if (rooted) progress = 1f
+        if (rooted) {
+            hooked = false
+            progress = 1f
+        }
         if (running || keepStatus) return
         status = when {
+            rooted -> "部署成功（KernelSU 已啟用）"
             hooked -> "Hook 運作中（部署進行中）"
-            rooted -> "KernelSU 已啟用，無需再次執行"
             ExploitRunner.isKernel419() && !deviceSupported && !testOffsetEnabled ->
                 "暫不支持此設備"
             else -> "KernelSU ${ExploitRunner.displayVersion(this)}｜核心：" +

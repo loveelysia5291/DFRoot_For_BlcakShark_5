@@ -46,15 +46,28 @@ KSUKO=$STAGE/ksu.ko
 KSUD=$STAGE/ksud
 LOG1=$STAGE/deploy.log
 LOG2=/data/local/tmp/dfroot-deploy.log
+PROGRESS_FILE=$STAGE/deploy.progress
 
 RESULT=failed
 DONE_WRITTEN=0
 
 # 每輪重寫腳本日誌，App 卡住或完成後會讀這些檔
-rm -f "$LOG1" "$LOG2" "$STAGE/ksud.log" 2>/dev/null
+rm -f "$LOG1" "$LOG2" "$STAGE/ksud.log" "$PROGRESS_FILE" 2>/dev/null
+
+# Fix ownership/permissions of files created by root inside $STAGE so the app
+# can read logs/progress and uninstall never hits error code 39.
+fix_stage_file() {
+    _f="$1"
+    [ -e "$_f" ] || return 0
+    chmod 0644 "$_f" 2>/dev/null
+    _owner=$(stat -c '%u:%g' "$STAGE" 2>/dev/null)
+    [ -n "$_owner" ] && chown "$_owner" "$_f" 2>/dev/null
+}
 
 progress() {
     echo "PROGRESS $1"
+    printf '%s\n' "$1" > "$PROGRESS_FILE" 2>/dev/null
+    fix_stage_file "$PROGRESS_FILE"
 }
 
 log() {
@@ -142,16 +155,6 @@ restore_selinux_enforcing() {
     [ "$_after" = "1" ]
 }
 
-# Fix ownership/permissions of files created by root inside $STAGE so the app
-# can read logs and uninstall never hits error code 39.
-fix_stage_file() {
-    _f="$1"
-    [ -e "$_f" ] || return 0
-    chmod 0644 "$_f" 2>/dev/null
-    _owner=$(stat -c '%u:%g' "$STAGE" 2>/dev/null)
-    [ -n "$_owner" ] && chown "$_owner" "$_f" 2>/dev/null
-}
-
 # Completion signal only (not a log). The Runner polls this marker to finish.
 mark_done() {
     [ "$DONE_WRITTEN" = "1" ] && return 0
@@ -206,7 +209,7 @@ if [ "$(id -u 2>/dev/null || echo 1)" != "0" ]; then
     exit 1
 fi
 log "root: uid=0 confirmed"
-progress 40
+progress 60
 
 # ---- manager package --------------------------------------------------------
 MGR_PKG=""
@@ -219,7 +222,6 @@ if [ -z "$MGR_PKG" ] && [ -f "$PREFS" ]; then
 fi
 [ -z "$MGR_PKG" ] && MGR_PKG=me.weishu.kernelsu
 log "manager package: $MGR_PKG"
-progress 50
 
 # ---- payload presence -------------------------------------------------------
 for f in "$KSUKO" "$KSUD"; do
@@ -238,7 +240,7 @@ chown 0:0 "$KSUD_INSTALL" 2>/dev/null
 chcon u:object_r:system_file:s0 "$KSUD_INSTALL" 2>/dev/null
 [ -x "$KSUD_INSTALL" ] || { log "FATAL: ksud not executable after install"; exit 1; }
 log "ksud installed -> $KSUD_INSTALL"
-progress 60
+progress 70
 
 # ---- load the KernelSU module -----------------------------------------------
 if [ -x /vendor/bin/insmod ]; then
@@ -286,7 +288,7 @@ else
         RC=0
     fi
 fi
-progress 75
+progress 80
 
 # ---- ksud late-load (in u:r:ksu:s0 context, safe /dev/null redir & waited) --
 adopt_zygote_env

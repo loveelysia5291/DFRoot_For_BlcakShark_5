@@ -94,37 +94,14 @@ data class OffsetModelSpec(
 )
 
 object OffsetCatalog {
-    // 4.19 自訂機型名單（依使用者提供）：
-    // 1. PAR-H0 | PTRT2206200OS00MP1 | 4.19.113-perf-g957c7e270183
-    // 2. PRS-A0 | PROS2210210CN00AS1 | 4.19.113-perf-g1ed58dd8e3ec
-    // 3. PAR-A0 | PTRT2210251CN00MP7 | 4.19.113-perf-g35d66f37c1f3 (最新)
-    // 4. PAR-A0 | PTRT2210251CN00MP7 | 4.19.113-perf-gfd92aff73417
+    // 4.19 自訂機型名單：
+    // - 黑鯊5國行版(PAR-A0): PTRT2210251CN00MP7 / 4.19.113-perf-g35d66f37c1f3 (最新), gfd92aff73417
+    // - 黑鯊5國際版(PAR-H0): PTRT2206200OS00MP1 / 4.19.113-perf-g957c7e270183
+    // - 黑鯊4國行版(PRS-A0): PROS2210210CN00AS1 / 4.19.113-perf-g1ed58dd8e3ec
     val models: List<OffsetModelSpec> = listOf(
         OffsetModelSpec(
-            model = "PAR-H0",
-            label = "黑5 國際版",
-            variants = listOf(
-                OffsetVariantSpec(
-                    id = "PTRT2206200OS00MP1@4.19.113-perf-g957c7e270183",
-                    romVersion = "PTRT2206200OS00MP1",
-                    kernel = "4.19.113-perf-g957c7e270183",
-                ),
-            ),
-        ),
-        OffsetModelSpec(
-            model = "PRS-A0",
-            label = "黑4 陸版",
-            variants = listOf(
-                OffsetVariantSpec(
-                    id = "PROS2210210CN00AS1@4.19.113-perf-g1ed58dd8e3ec",
-                    romVersion = "PROS2210210CN00AS1",
-                    kernel = "4.19.113-perf-g1ed58dd8e3ec",
-                ),
-            ),
-        ),
-        OffsetModelSpec(
             model = "PAR-A0",
-            label = "黑5 陸版",
+            label = "黑鯊5國行版",
             variants = listOf(
                 OffsetVariantSpec(
                     id = "PTRT2210251CN00MP7@4.19.113-perf-g35d66f37c1f3",
@@ -135,6 +112,28 @@ object OffsetCatalog {
                     id = "PTRT2210251CN00MP7@4.19.113-perf-gfd92aff73417",
                     romVersion = "PTRT2210251CN00MP7",
                     kernel = "4.19.113-perf-gfd92aff73417",
+                ),
+            ),
+        ),
+        OffsetModelSpec(
+            model = "PAR-H0",
+            label = "黑鯊5國際版",
+            variants = listOf(
+                OffsetVariantSpec(
+                    id = "PTRT2206200OS00MP1@4.19.113-perf-g957c7e270183",
+                    romVersion = "PTRT2206200OS00MP1",
+                    kernel = "4.19.113-perf-g957c7e270183",
+                ),
+            ),
+        ),
+        OffsetModelSpec(
+            model = "PRS-A0",
+            label = "黑鯊4國行版",
+            variants = listOf(
+                OffsetVariantSpec(
+                    id = "PROS2210210CN00AS1@4.19.113-perf-g1ed58dd8e3ec",
+                    romVersion = "PROS2210210CN00AS1",
+                    kernel = "4.19.113-perf-g1ed58dd8e3ec",
                 ),
             ),
         ),
@@ -154,9 +153,6 @@ object OffsetCatalog {
 
     fun labelFor(model: String): String =
         models.firstOrNull { it.model == model }?.label ?: model
-
-    fun kernelSummaryFor(model: String): String =
-        variantsFor(model).joinToString(" / ") { it.kernel.substringAfter("perf-", it.kernel) }
 }
 
 /** Everything the Compose tree renders; owned by [MainActivity]. */
@@ -342,7 +338,7 @@ private fun HomeScreen(
     )
 
     val headlineText = when {
-        isSuccess -> "注入成功"
+        isSuccess -> "部署成功"
         isFailed -> "注入失敗"
         state.hooked -> "部署進行中"
         state.running -> "部署中"
@@ -560,8 +556,7 @@ private fun HomeScreen(
                                 enabled = !state.running,
                                 onSelect = onSelectOffsetModel,
                                 modifier = Modifier.weight(1f),
-                                display = { m -> "${OffsetCatalog.labelFor(m)} ($m)" },
-                                subDisplay = { m -> "核心：${OffsetCatalog.kernelSummaryFor(m)}" },
+                                display = { m -> "${OffsetCatalog.labelFor(m)}($m)" },
                             )
                             OffsetDropdown(
                                 label = "版本",
@@ -571,11 +566,7 @@ private fun HomeScreen(
                                 onSelect = onSelectOffsetVersion,
                                 modifier = Modifier.weight(1f),
                                 display = { id ->
-                                    val v = OffsetCatalog.findVariant(state.selectedOffsetModel, id)
-                                    if (v != null) {
-                                        val tag = v.kernel.substringAfter("perf-", v.kernel)
-                                        "${v.romVersion} · ${tag.take(6)}"
-                                    } else id
+                                    OffsetCatalog.findVariant(state.selectedOffsetModel, id)?.romVersion ?: id
                                 },
                                 subDisplay = { id ->
                                     OffsetCatalog.findVariant(state.selectedOffsetModel, id)?.kernel ?: ""
