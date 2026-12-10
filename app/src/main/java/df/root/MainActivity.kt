@@ -240,19 +240,21 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
         try {
             val rc = ExploitRunner.run(createDeviceProtectedStorageContext(), this)
             val msg = when (rc) {
-                0 -> "部署成功（KernelSU 已啟用）"
+                0 -> "部署成功"
                 1 -> "DFRoot：失敗 — 部署失敗（請查看紀錄）"
                 2 -> "DFRoot：失敗 — 請檢查 logcat 與 dmesg"
                 else -> "DFRoot：失敗 — 檔案修補失敗"
             }
             mMain.post {
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                status = msg
                 if (rc == 0) {
+                    status = ""
                     progress = 1f
                     rooted = true
+                    hooked = false
                     managerAvailable = true
                 } else {
+                    status = msg
                     rooted = false
                 }
             }
@@ -275,7 +277,7 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
 
     private fun updateRunButton(keepStatus: Boolean = false) {
         hooked = File("/proc/dfroot_su").exists()
-        rooted = ExploitRunner.isDeployedThisBoot()
+        rooted = ExploitRunner.isDeployedThisBoot(createDeviceProtectedStorageContext())
         managerAvailable = selectedSuManager != null || ExploitRunner.managerPackage() != null
         deviceSupported = !ExploitRunner.isKernel419() || ExploitRunner.isSupported419Device()
         testOffsetEnabled = ExploitRunner.isTestOffsetEnabled(this)
@@ -292,10 +294,10 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
         if (rooted) {
             hooked = false
             progress = 1f
+            status = ""
         }
-        if (running || keepStatus) return
+        if (running || keepStatus || rooted) return
         status = when {
-            rooted -> "部署成功（KernelSU 已啟用）"
             hooked -> "Hook 運作中（部署進行中）"
             ExploitRunner.isKernel419() && !deviceSupported && !testOffsetEnabled ->
                 "暫不支持此設備"

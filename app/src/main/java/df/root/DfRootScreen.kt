@@ -435,13 +435,15 @@ private fun HomeScreen(
                     .height(6.dp),
             )
 
-            // Status text
-            Text(
-                text = state.status,
-                style = MiuixTheme.textStyles.footnote1,
-                color = colors.onSurfaceVariantSummary,
-                maxLines = 1,
-            )
+            // Status text (部署成功時不顯示底部多餘提示)
+            if (!isSuccess && state.status.isNotEmpty()) {
+                Text(
+                    text = state.status,
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = colors.onSurfaceVariantSummary,
+                    maxLines = 1,
+                )
+            }
 
             // KernelSU Manager Selection (all kernels)
             run {

@@ -51,27 +51,45 @@ PROGRESS_FILE=$STAGE/deploy.progress
 RESULT=failed
 DONE_WRITTEN=0
 
-# 每輪重寫腳本日誌，App 卡住或完成後會讀這些檔
-rm -f "$LOG1" "$LOG2" "$STAGE/ksud.log" "$PROGRESS_FILE" 2>/dev/null
+# 每輪原地清空日誌與進度檔（保留 App 預建檔案的 UID 與 SELinux MCS 標籤），App 可穩定讀取
+: > "$LOG1" 2>/dev/null || rm -f "$LOG1" 2>/dev/null
+: > "$STAGE/ksud.log" 2>/dev/null || rm -f "$STAGE/ksud.log" 2>/dev/null
+: > "$PROGRESS_FILE" 2>/dev/null || rm -f "$PROGRESS_FILE" 2>/dev/null
+rm -f "$LOG2" 2>/dev/null
 
-# Fix ownership/permissions of files created by root inside $STAGE so the app
-# can read logs/progress and uninstall never hits error code 39.
+# Fix ownership, permissions, and SELinux context of files inside $STAGE so the
+# app can always read them under SELinux Enforcing and uninstall never fails.
 fix_stage_file() {
     _f="$1"
     [ -e "$_f" ] || return 0
-    chmod 0644 "$_f" 2>/dev/null
+    chmod 0644 "$_f" 2>/dev/null || run_in_ksu_ctx chmod 0644 "$_f" 2>/dev/null || true
     _owner=$(stat -c '%u:%g' "$STAGE" 2>/dev/null)
-    [ -n "$_owner" ] && chown "$_owner" "$_f" 2>/dev/null
+    [ -n "$_owner" ] && { chown "$_owner" "$_f" 2>/dev/null || run_in_ksu_ctx chown "$_owner" "$_f" 2>/dev/null || true; }
+    _ctx=$(ls -dZ "$STAGE" 2>/dev/null | awk '{print $1}')
+    case "$_ctx" in
+        u:object_r:*)
+            chcon "$_ctx" "$_f" 2>/dev/null || run_in_ksu_ctx chcon "$_ctx" "$_f" 2>/dev/null || true
+            ;;
+    esac
+}
+
+write_stage_text() {
+    _dst="$1"
+    _txt="$2"
+    if printf '%s\n' "$_txt" > "$_dst" 2>/dev/null; then
+        return 0
+    fi
+    run_in_ksu_ctx sh -c 'printf "%s\n" "$2" > "$1"' _ "$_dst" "$_txt" 2>/dev/null
 }
 
 progress() {
     echo "PROGRESS $1"
-    printf '%s\n' "$1" > "$PROGRESS_FILE" 2>/dev/null
+    write_stage_text "$PROGRESS_FILE" "$1"
     fix_stage_file "$PROGRESS_FILE"
 }
 
 log() {
-    echo "$@" >> "$LOG1" 2>/dev/null || echo "$@" >> "$LOG2" 2>/dev/null
+    echo "$@" >> "$LOG1" 2>/dev/null || run_in_ksu_ctx sh -c 'echo "$2" >> "$1"' _ "$LOG1" "$*" 2>/dev/null || echo "$@" >> "$LOG2" 2>/dev/null
     echo "[ksu] $@" 2>/dev/null
 }
 
@@ -160,13 +178,16 @@ mark_done() {
     [ "$DONE_WRITTEN" = "1" ] && return 0
     DONE_WRITTEN=1
     _line="DEPLOY_DONE $(date) result=$RESULT"
-    echo "$_line" > "$MIRROR_DONE" 2>/dev/null
-    {
-        echo "$_line"
-        [ -n "$HEALTH" ] && echo "$HEALTH"
-    } > "$DONE_MARKER" 2>/dev/null
+    write_stage_text "$MIRROR_DONE" "$_line"
+    if [ -n "$HEALTH" ]; then
+        _done_body="$_line
+$HEALTH"
+    else
+        _done_body="$_line"
+    fi
+    write_stage_text "$DONE_MARKER" "$_done_body"
     fix_stage_file "$DONE_MARKER"
-    chmod 0666 "$DONE_MARKER" 2>/dev/null
+    chmod 0666 "$DONE_MARKER" 2>/dev/null || run_in_ksu_ctx chmod 0666 "$DONE_MARKER" 2>/dev/null || true
     fix_stage_file "$LOG1"
     fix_stage_file "$STAGE/ksud.log"
 }
@@ -177,6 +198,7 @@ HEALTH=""
 health_report() {
     _k=no
     grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null && _k=yes
+    [ "$_k" = "no" ] && run_in_ksu_ctx grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null && _k=yes
     _ksud=missing
     [ -f /data/adb/ksud ] && _ksud="$(wc -c < /data/adb/ksud)B"
     [ -x /data/adb/ksud ] && _ksud="$_ksud+exec"
