@@ -78,9 +78,19 @@ jobs:
           APK=$(ls app/build/outputs/apk/release/DFRoot_*.apk | head -n1)
           VER=$(basename "$APK" .apk)
           VER=${VER#DFRoot_}
+          IS_PRE=false
+          MAKE_LATEST=true
+          case "$VER" in
+            *-beta*|*-alpha*|*-rc*|*-test*)
+              IS_PRE=true
+              MAKE_LATEST=false
+              ;;
+          esac
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "apk=${APK}" >> "$GITHUB_OUTPUT"
-          echo "building DFRoot ${VER}"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "make_latest=${MAKE_LATEST}" >> "$GITHUB_OUTPUT"
+          echo "building DFRoot ${VER} (prerelease=${IS_PRE})"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -102,15 +112,15 @@ jobs:
           body: |
             DFRoot_For_BlcakShark_5 ${{ steps.ver.outputs.version }}
 
-            DFRoot_For_BlcakShark_5 ${{ steps.ver.outputs.version }}
+            支援 KernelSU (ksud late-load) 與 4.19 動態符號解析 / 測試偏移選擇
+            4.19 已內建支援機型：
+            - PAR-H0 (黑鯊5 國際版, 4.19.113-perf-g957c7e270183 / PTRT2206200OS00MP1)
+            - PAR-A0 (黑鯊5 陸版, 4.19.113-perf-gfd92aff73417 / g35d66f37c1f3 / PTRT2210251CN00MP7)
+            - PRS-A0 (黑鯊4 陸版, 4.19.113-perf-g1ed58dd8e3ec / PROS2210210CN00AS1)
+            亦支援 GKI 5.10+ 裝置。
 
-            支援 KernelSU (ksud late-load)
-            系統版本:JOYUI13 22.06.20
-            核心版本:4.19.113-perf-g957c7e270183
-            版本號碼:PTRT2206200OS00MP1  
-            
           files: ${{ steps.ver.outputs.apk }}
           fail_on_unmatched_files: true
-          make_latest: true
+          make_latest: ${{ steps.ver.outputs.make_latest == 'true' }}
           draft: false
-          prerelease: false
+          prerelease: ${{ steps.ver.outputs.is_prerelease == 'true' }}

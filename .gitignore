@@ -17,3 +17,6 @@ lkm/*.mod.c
 lkm/*.o
 lkm/*.ko
 lkm/*.symvers
+lkm/*.cmd
+lkm/.tmp_versions/
+lkm/modules.order

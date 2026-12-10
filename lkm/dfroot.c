@@ -46,14 +46,30 @@ typedef long (*probe_read_t)(void *dst, const void *src, size_t len);
  * kaslr seed the slide is 0 and behaviour is unchanged.
  */
 extern int printk(const char *fmt, ...);
+extern int sprint_symbol(char *buffer, unsigned long address);
 #define DEV_PRINTK_LINK 0xffffff8008154760UL  /* printk in device System.map */
+
+/* kallsyms_lookup_name() is NOT exported, but its link-time address is
+ * byte-identical across the kona 4.19.113-perf builds (H0 g957 / PRS g1ed5 /
+ * A0 g35d all 0xffffff80081a1a28). Resolve every other symbol by name through
+ * it; the static table below is only a fallback when lookup returns 0. */
+#define LINK_KALLSYMS_LOOKUP 0xffffff80081a1a28UL
 
 static unsigned long kaslr_slide(void)
 {
     return (unsigned long)printk - DEV_PRINTK_LINK;
 }
 
+static kallsyms_lookup_name_t g_lookup;
+
 static insn_patch_t insn_patch_text;
+
+static void km_touch(const char *path)
+{
+    struct file *f = filp_open(path, O_CREAT | O_WRONLY, 0644);
+    if (!IS_ERR(f))
+        filp_close(f, NULL);
+}
 
 /*
  * Device: Black Shark 5 (SHARK PAR-H0), Android 12,
@@ -64,6 +80,17 @@ static insn_patch_t insn_patch_text;
  */
 static unsigned long __nocfi resolve_sym(const char *name)
 {
+    unsigned long a;
+
+    /* Primary: runtime name resolution through kallsyms_lookup_name. Works
+     * across vendor builds without a per-device static table. */
+    if (g_lookup) {
+        a = g_lookup(name);
+        if (a)
+            return a;
+    }
+
+    /* Fallback: static kona 4.19.113 link-time addresses plus KASLR slide. */
     if (!strcmp(name, "aarch64_insn_patch_text"))
         return 0xffffff8008093b70UL + kaslr_slide();
     if (!strcmp(name, "module_kallsyms_lookup_name"))
@@ -192,12 +219,17 @@ static void probe_dump(void)
     struct file *f;
     loff_t off = 0;
     unsigned long slide = kaslr_slide();
-    unsigned long init_task = LINK_INIT_TASK + slide;
-    unsigned long init_cred = LINK_INIT_CRED + slide;
-    unsigned long init_mm = LINK_INIT_MM + slide;
+    unsigned long init_task, init_cred, init_mm, kvo_addr, msa_addr;
     unsigned long kvo, msa, cur = (unsigned long)current;
     char hdr[256];
     int hlen;
+
+    init_task = g_lookup ? g_lookup("init_task") : 0;
+    if (!init_task) init_task = LINK_INIT_TASK + slide;
+    init_cred = g_lookup ? g_lookup("init_cred") : 0;
+    if (!init_cred) init_cred = LINK_INIT_CRED + slide;
+    init_mm = g_lookup ? g_lookup("init_mm") : 0;
+    if (!init_mm) init_mm = LINK_INIT_MM + slide;
 
     pr = (probe_read_t)resolve_sym("probe_kernel_read");
     if (!pr) { pr_warn("dfroot: probe_kernel_read missing\n"); return; }
@@ -205,8 +237,12 @@ static void probe_dump(void)
     buf = kmalloc(PROBE_BLOB, GFP_KERNEL);
     if (!buf) return;
 
-    kvo = *(unsigned long *)(LINK_KIMAGE_VOFFSET + slide);
-    msa = *(unsigned long *)(LINK_MEMSTART_ADDR + slide);
+    kvo_addr = g_lookup ? g_lookup("kimage_voffset") : 0;
+    if (!kvo_addr) kvo_addr = LINK_KIMAGE_VOFFSET + slide;
+    msa_addr = g_lookup ? g_lookup("memstart_addr") : 0;
+    if (!msa_addr) msa_addr = LINK_MEMSTART_ADDR + slide;
+    kvo = *(unsigned long *)kvo_addr;
+    msa = *(unsigned long *)msa_addr;
 
     f = filp_open("/data/local/tmp/dfroot-probe.bin",
                   O_CREAT | O_WRONLY | O_TRUNC, 0644);
@@ -245,15 +281,18 @@ static int __nocfi __init dfroot_init(void)
     module_kallsyms_lookup_name_t mkln;
     void *oplus_exe_fn, *oplus_root_fn, *defex_enforce_fn, *defex_umh_fn;
 
-    // Black Shark 5 (4.19): no ksud/manager stack; SELinux permissive only.
-    // Symbol finder: static resolution table (see resolve_sym above)
+    // Symbol finder: runtime kallsyms_lookup_name first, static table fallback.
+    g_lookup = (kallsyms_lookup_name_t)(LINK_KALLSYMS_LOOKUP + kaslr_slide());
+    pr_info("dfroot: lookup=%px slide=%lx\n", g_lookup, kaslr_slide());
     get_addr = resolve_sym;
 
     insn_patch_text = (insn_patch_t)get_addr("aarch64_insn_patch_text");
     if (!insn_patch_text) {
         pr_err("dfroot: aarch64_insn_patch_text not found\n");
+        km_touch("/dev/dfke1");
         return -EINVAL;
     }
+    km_touch("/dev/dfk1");
 
     mkln = (module_kallsyms_lookup_name_t)get_addr("module_kallsyms_lookup_name");
 
@@ -273,12 +312,29 @@ static int __nocfi __init dfroot_init(void)
         path_put_fn(&p);
         pr_info("dfroot: cleared page cache for crash_dump64\n");
     }
+    km_touch("/dev/dfk2");
 
     // Disable SELinux
     selinux_state = (bool *)get_addr("selinux_state");
     if (!selinux_state) {
         pr_err("dfroot: selinux_state not found\n");
+        km_touch("/dev/dfke2");
         return -EINVAL;
+    }
+    /* Self-check: verify the resolved address really names selinux_state before
+     * writing. A wrong fallback address would silently scribble into an adjacent
+     * buffer; sprint_symbol() reads the live symbol table, so a mismatch aborts
+     * here instead of degrading silently. */
+    {
+        char sym[128] = {0};
+        sprint_symbol(sym, (unsigned long)selinux_state);
+        pr_info("dfroot: selinux_state=%px name=%s\n", selinux_state, sym);
+        if (strncmp(sym, "selinux_state", 13)) {
+            pr_err("dfroot: address mismatch (%px is %s), refusing to write\n",
+                   selinux_state, sym);
+            km_touch("/dev/dfke2");
+            return -EINVAL;
+        }
     }
     /* DO NOT clear initialized: on DEVELOP trees it sits at [3] and clearing
      * it panics the kernel on the next mount (SELinux behaves as uninitialized
@@ -304,6 +360,7 @@ static int __nocfi __init dfroot_init(void)
             pr_warn("dfroot: dmesg_restrict open failed\n");
         }
     }
+    km_touch("/dev/dfk3");
 
     // IMPORTANT: do NOT patch avc_has_perm / avc_has_perm_noaudit here.
     // Returning 0 from the AVC made SELinux "show Enforcing but allow
@@ -355,6 +412,7 @@ static int __nocfi __init dfroot_init(void)
      * if /data is mounted nosuid (the client is not setuid). */
     g_su_proc_entry = proc_create("dfroot_su", 0666, NULL, &su_proc_fops);
     pr_info("dfroot: /proc/dfroot_su created\n");
+    km_touch("/dev/dfk4");
 
     {
         int dep_ret;

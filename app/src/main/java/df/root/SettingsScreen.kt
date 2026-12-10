@@ -81,10 +81,11 @@ fun SettingsScreen(
 
         SmallTitle("關於")
 
+        val isBetaBuild = BuildConfig.VERSION_NAME.contains("beta", ignoreCase = true)
         Card(modifier = Modifier.padding(horizontal = 16.dp)) {
             BasicComponent(
                 title = "版本",
-                summary = BuildConfig.VERSION_NAME,
+                summary = if (isBetaBuild) "${BuildConfig.VERSION_NAME}（測試版）" else BuildConfig.VERSION_NAME,
             )
             HorizontalDivider()
             BasicComponent(

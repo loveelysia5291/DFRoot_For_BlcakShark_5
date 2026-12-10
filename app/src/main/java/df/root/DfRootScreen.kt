@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -42,9 +43,12 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
@@ -78,14 +82,33 @@ data class SuManagerItem(
 @Immutable
 data class OffsetModelSpec(
     val model: String,
+    val label: String,
+    val kernel: String,
     val versions: List<String>,
 )
 
 object OffsetCatalog {
+    // 4.19 支援的三台（黑4陸 / 黑5陸 / 黑5國際）。
+    // model = Build.MODEL 比對 ID；label = 下拉顯示名；kernel = 對應 uname 4.19.113-perf-g<sha>；
+    // versions = ROM 版本標籤。PAR-A0 有兩顆 kernel：內嵌 ko 綁 gfd92（舊 baseline），實機跑 g35d。
     val models: List<OffsetModelSpec> = listOf(
         OffsetModelSpec(
             model = "PAR-H0",
+            label = "黑5 國際版",
+            kernel = "g957c7e270183",
             versions = listOf("PTRT2206200OS00MP1"),
+        ),
+        OffsetModelSpec(
+            model = "PAR-A0",
+            label = "黑5 陸版",
+            kernel = "gfd92aff73417 / g35d66f37c1f3",
+            versions = listOf("PTRT2210251CN00MP7"),
+        ),
+        OffsetModelSpec(
+            model = "PRS-A0",
+            label = "黑4 陸版",
+            kernel = "g1ed58dd8e3ec",
+            versions = listOf("PROS2210210CN00AS1"),
         ),
     )
 
@@ -94,6 +117,12 @@ object OffsetCatalog {
 
     fun latestVersionFor(model: String): String =
         versionsFor(model).firstOrNull() ?: ExploitRunner.DEFAULT_OFFSET_VERSION
+
+    fun labelFor(model: String): String =
+        models.firstOrNull { it.model == model }?.label ?: model
+
+    fun kernelFor(model: String): String =
+        models.firstOrNull { it.model == model }?.kernel ?: ""
 }
 
 /** Everything the Compose tree renders; owned by [MainActivity]. */
@@ -159,6 +188,7 @@ private fun DfRootContent(
     val scope = rememberCoroutineScope()
     val pager = rememberPagerState(pageCount = { 2 })
     val tab = pager.currentPage
+    val isBetaBuild = BuildConfig.VERSION_NAME.contains("beta", ignoreCase = true)
 
     fun go(page: Int) = scope.launch { pager.animateScrollToPage(page) }
 
@@ -175,6 +205,30 @@ private fun DfRootContent(
                     else -> "設定"
                 },
                 subtitle = if (tab == 0) "@diabl0w github/xda" else "",
+                actions = {
+                    if (isBetaBuild) {
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 14.dp)
+                                .background(
+                                    color = Color(0x22FF9800),
+                                    shape = RoundedCornerShape(8.dp),
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = Color(0x66FF9800),
+                                    shape = RoundedCornerShape(8.dp),
+                                )
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = "測試版",
+                                style = MiuixTheme.textStyles.footnote2.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color(0xFFFF9800),
+                            )
+                        }
+                    }
+                },
             )
         },
         bottomBar = {
@@ -472,6 +526,8 @@ private fun HomeScreen(
                                 enabled = !state.running,
                                 onSelect = onSelectOffsetModel,
                                 modifier = Modifier.weight(1f),
+                                display = { m -> "${OffsetCatalog.labelFor(m)} ($m)" },
+                                subDisplay = { m -> "核心：${OffsetCatalog.kernelFor(m)}" },
                             )
                             OffsetDropdown(
                                 label = "版本",
@@ -612,9 +668,11 @@ private fun HomeScreen(
 
             Spacer(Modifier.weight(1f))
 
+            val isBetaBuild = BuildConfig.VERSION_NAME.contains("beta", ignoreCase = true)
             Text(
-                text = "DFRoot ${BuildConfig.VERSION_NAME} · 核心 " +
-                    System.getProperty("os.version", "?"),
+                text = "DFRoot ${BuildConfig.VERSION_NAME}" +
+                    (if (isBetaBuild) "（測試版）" else "") +
+                    " · 核心 " + System.getProperty("os.version", "?"),
                 style = MiuixTheme.textStyles.footnote2,
                 color = colors.onSurfaceVariantSummary,
                 modifier = Modifier
@@ -634,9 +692,13 @@ private fun OffsetDropdown(
     enabled: Boolean,
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
+    display: (String) -> String = { it },
+    subDisplay: (String) -> String = { "" },
 ) {
     val colors = MiuixTheme.colorScheme
+    val density = LocalDensity.current
     var expanded by remember { mutableStateOf(false) }
+    val popupOffsetY = remember(density) { with(density) { 4.dp.roundToPx() } }
 
     Box(modifier = modifier) {
         Row(
@@ -666,7 +728,7 @@ private fun OffsetDropdown(
                     maxLines = 1,
                 )
                 Text(
-                    text = selected.ifEmpty { "無" },
+                    text = display(selected).ifEmpty { "無" },
                     style = MiuixTheme.textStyles.body2,
                     color = colors.onSurface,
                     maxLines = 1,
@@ -683,13 +745,14 @@ private fun OffsetDropdown(
 
         if (expanded) {
             Popup(
-                alignment = Alignment.TopStart,
+                alignment = Alignment.BottomStart,
+                offset = IntOffset(0, popupOffsetY),
                 onDismissRequest = { expanded = false },
                 properties = PopupProperties(focusable = true),
             ) {
                 Card(
                     modifier = Modifier
-                        .padding(top = 4.dp)
+                        .widthIn(min = 180.dp, max = 320.dp)
                         .border(
                             width = 1.dp,
                             color = colors.outline.copy(alpha = 0.2f),
@@ -701,6 +764,7 @@ private fun OffsetDropdown(
                     ) {
                         options.forEach { option ->
                             val isSelected = option == selected
+                            val sub = subDisplay(option)
                             Row(
                                 modifier = Modifier
                                     .clickable {
@@ -711,12 +775,23 @@ private fun OffsetDropdown(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text(
-                                    text = option,
-                                    style = MiuixTheme.textStyles.body2,
-                                    color = if (isSelected) colors.primary else colors.onSurface,
-                                    maxLines = 1,
-                                )
+                                Column(modifier = Modifier.weight(1f, fill = false)) {
+                                    Text(
+                                        text = display(option),
+                                        style = MiuixTheme.textStyles.body2,
+                                        color = if (isSelected) colors.primary else colors.onSurface,
+                                        maxLines = 1,
+                                    )
+                                    if (sub.isNotEmpty()) {
+                                        Text(
+                                            text = sub,
+                                            style = MiuixTheme.textStyles.footnote2,
+                                            color = colors.onSurfaceVariantSummary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                                 if (isSelected) {
                                     Icon(
                                         imageVector = DfIcons.Check,
