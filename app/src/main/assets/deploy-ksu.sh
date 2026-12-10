@@ -3,16 +3,25 @@
 # DFRoot -> KernelSU late-load deployment (Black Shark 4/5, SHARK 4.19)
 # kernel 4.19.113-perf, non-GKI, RAM-only.
 #
-# Build: 5.1.9.3-detach
-#   1. Transitions ksud into u:r:ksu:s0 via /proc/self/attr/exec before exec.
-#   2. Directs ksud log into pre-created $STAGE/ksud.log (not /data/local/tmp)
+# Build: 5.1.9.5-post
+#   1. Splits the run in two processes: the main shell only resolves the manager,
+#      checks payloads and installs ksud, then spawns `--post` in a NEW session
+#      and exits. Everything that touches insmod/ksud/am runs in that worker.
+#      (On H0 the main shell is gone the instant the module goes live: empty
+#       deploy.done, EXIT trap never ran, no insmod in ps. A process created
+#       BEFORE the module loads and setsid'd away is the only thing that
+#       survives that moment.)
+#   2. Transitions ksud into u:r:ksu:s0 via /proc/self/attr/exec before exec.
+#   3. Directs ksud log into pre-created $STAGE/ksud.log (not /data/local/tmp)
 #      while keeping stdout/stderr on /dev/null for am commands.
-#   3. Waits for the daemonized `ksud late-load` process to finish (up to 3s).
-#   4. Forces the Manager to restart so it picks up the new kernel side.
-#   5. Never touches SELinux enforcing: ksu restores it on its own
+#   4. Waits for the daemonized `ksud late-load` process to finish (up to 3s).
+#   5. Forces the Manager to restart so it picks up the new kernel side.
+#   6. Never touches SELinux enforcing: ksu restores it on its own
 #      (dmesg: defer_enforcing ... services event primary, 60s safety net).
-#   6. Restores $DONE_MARKER permissions/owner to match $STAGE in mark_done()
+#   7. Restores $DONE_MARKER permissions/owner to match $STAGE in mark_done()
 #      to prevent uninstall code 39 / mkdirs failed on reinstall.
+#   8. Every exec-based fallback is wrapped in tmo, so a blocked su/ksud/am
+#      can never freeze the worker (that is how 5.1.9.3 died silently).
 # ==============================================================================
 
 export PATH=/debug_ramdisk:/system/xbin:/system/bin:/sbin:/vendor/bin
@@ -30,7 +39,7 @@ if [ "$DFROOT_DETACHED" != "1" ]; then
     export DFROOT_DETACHED=1
     # $0 有可能是 "sh"（被 sh -c 包起來執行時），所以優先用固定路徑重跑自己。
     _self="$STAGE/deploy-magisk.sh"
-    [ -x "$_self" ] || _self="$0"
+    [ -f "$_self" ] || _self="$0"
     if command -v setsid >/dev/null 2>&1; then
         setsid sh "$_self" "$@" < /dev/null > /dev/null 2>&1 &
     else
@@ -39,6 +48,17 @@ if [ "$DFROOT_DETACHED" != "1" ]; then
     exit 0
 fi
 trap '' PIPE HUP
+
+# ---- 模式：main / post -------------------------------------------------------
+# main：解析管理器 → payload 檢查 → 裝 ksud → 開 post worker → 自己退出。
+# post：在獨立 session 內做 insmod → ksud late-load → 開管理器 → 落 done marker。
+# 為什麼要分：H0 上模組一進核，主殼這條進程樹就會被整條收掉（deploy.done 0 bytes、
+# EXIT trap 沒跑、ps 沒有 insmod），只留下「kernelsu is live」一行。所以 insmod 之後
+# 的每一步都必須由「模組載入之前就已經存在、且已 setsid 出去」的進程來做。
+DFROOT_MODE=main
+case "$1" in
+    --post) DFROOT_MODE=post ;;
+esac
 
 PREFS=$STAGE/shared_prefs/dfroot.xml
 DONE_MARKER=$STAGE/deploy.done
@@ -55,10 +75,13 @@ RESULT=failed
 DONE_WRITTEN=0
 
 # 每輪原地清空日誌與進度檔（保留 App 預建檔案的 UID 與 SELinux MCS 標籤），App 可穩定讀取
-: > "$LOG1" 2>/dev/null || rm -f "$LOG1" 2>/dev/null
-: > "$STAGE/ksud.log" 2>/dev/null || rm -f "$STAGE/ksud.log" 2>/dev/null
-: > "$PROGRESS_FILE" 2>/dev/null || rm -f "$PROGRESS_FILE" 2>/dev/null
-rm -f "$LOG2" 2>/dev/null
+# post worker 不能清：它接手時主殼剛寫完前置日誌，清掉就看不到前因。
+if [ "$DFROOT_MODE" = "main" ]; then
+    : > "$LOG1" 2>/dev/null || rm -f "$LOG1" 2>/dev/null
+    : > "$STAGE/ksud.log" 2>/dev/null || rm -f "$STAGE/ksud.log" 2>/dev/null
+    : > "$PROGRESS_FILE" 2>/dev/null || rm -f "$PROGRESS_FILE" 2>/dev/null
+    rm -f "$LOG2" 2>/dev/null
+fi
 
 # 預先快取 timeout 可用性與 $STAGE 的擁有者 / SELinux context，避免每次 progress() 重複查詢
 if command -v timeout >/dev/null 2>&1; then
@@ -85,11 +108,11 @@ tmo() {
 fix_stage_file() {
     _f="$1"
     [ -e "$_f" ] || return 0
-    chmod 0644 "$_f" 2>/dev/null || run_in_ksu_ctx chmod 0644 "$_f" 2>/dev/null || true
-    [ -n "$_STAGE_OWNER" ] && { chown "$_STAGE_OWNER" "$_f" 2>/dev/null || run_in_ksu_ctx chown "$_STAGE_OWNER" "$_f" 2>/dev/null || true; }
+    chmod 0644 "$_f" 2>/dev/null || tmo 3 run_in_ksu_ctx chmod 0644 "$_f" 2>/dev/null || true
+    [ -n "$_STAGE_OWNER" ] && { chown "$_STAGE_OWNER" "$_f" 2>/dev/null || tmo 3 run_in_ksu_ctx chown "$_STAGE_OWNER" "$_f" 2>/dev/null || true; }
     case "$_STAGE_CTX" in
         u:object_r:*)
-            chcon "$_STAGE_CTX" "$_f" 2>/dev/null || run_in_ksu_ctx chcon "$_STAGE_CTX" "$_f" 2>/dev/null || true
+            chcon "$_STAGE_CTX" "$_f" 2>/dev/null || tmo 3 run_in_ksu_ctx chcon "$_STAGE_CTX" "$_f" 2>/dev/null || true
             ;;
     esac
 }
@@ -100,7 +123,7 @@ write_stage_text() {
     if printf '%s\n' "$_txt" > "$_dst" 2>/dev/null; then
         return 0
     fi
-    run_in_ksu_ctx sh -c 'printf "%s\n" "$2" > "$1"' _ "$_dst" "$_txt" 2>/dev/null
+    tmo 3 run_in_ksu_ctx sh -c 'printf "%s\n" "$2" > "$1"' _ "$_dst" "$_txt" 2>/dev/null
 }
 
 progress() {
@@ -110,7 +133,12 @@ progress() {
 }
 
 log() {
-    echo "$@" >> "$LOG1" 2>/dev/null || run_in_ksu_ctx sh -c 'echo "$2" >> "$1"' _ "$LOG1" "$*" 2>/dev/null || echo "$@" >> "$LOG2" 2>/dev/null
+    echo "$@" >> "$LOG1" 2>/dev/null || tmo 3 run_in_ksu_ctx sh -c 'echo "$2" >> "$1"' _ "$LOG1" "$*" 2>/dev/null || echo "$@" >> "$LOG2" 2>/dev/null
+    # post worker 一律再寫一份到 /data/local/tmp：模組進核後 $STAGE 若因 SELinux/policy
+    # 變動而寫不進去，這份仍能留下 insmod/ksud/am 的完整軌跡。
+    if [ "$DFROOT_MODE" = "post" ]; then
+        echo "$@" >> "$LOG2" 2>/dev/null
+    fi
     echo "[ksu] $@" 2>/dev/null
 }
 
@@ -210,27 +238,55 @@ HEALTH manager=$MGR_PKG"
     # init_mm/kvo/memstart），用來跟 KSU 印的 kvo 對帳。
     log "HEALTH dfroot_probe: $(tmo 3 sh -c "head -c 256 /data/local/tmp/dfroot-probe.bin 2>/dev/null | tr -d '\0' | head -n1")"
 }
+
+# ---- 開啟 KernelSU 管理器（移植自 offfix49：force-stop + am start + monkey 備援）----
+# 原本這一步只有 App 端 launchManager() 會做，而它要等 rc==0；部署中途斷掉就
+# 永遠沒人開管理器。這裡直接在 root worker 內用 launch intent 開，帶 section=modules
+# 讓管理器落在模組頁，am 不吃再退回 monkey。
 launch_manager() {
     _pkg="$1"
-    run_in_ksu_ctx am force-stop "$_pkg" >/dev/null 2>&1 || true
+    # pidof 對長 package 名不一定命中（comm 只留 15 字元），再補 ps 精確比對
+    _mgr_pid() {
+        tmo 3 pidof "$_pkg" 2>/dev/null && return 0
+        tmo 3 ps -A -o PID,NAME 2>/dev/null | awk -v p="$_pkg" '$2==p{print $1; exit}'
+    }
+    log "manager-launch: force-stop $_pkg"
+    tmo 12 run_in_ksu_ctx am force-stop "$_pkg" >/dev/null 2>&1 || true
     sleep 0.3
-    run_in_ksu_ctx am start -a android.intent.action.MAIN \
+    log "manager-launch: am start (launch intent)"
+    tmo 12 run_in_ksu_ctx am start -a android.intent.action.MAIN \
         -c android.intent.category.LAUNCHER -p "$_pkg" \
         -e section modules --activity-clear-task >/dev/null 2>&1
-    sleep 0.3
-    if ! tmo 3 pidof "$_pkg" >/dev/null 2>&1; then
-        run_in_ksu_ctx monkey -p "$_pkg" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+    sleep 0.5
+    if [ -z "$(_mgr_pid)" ]; then
+        log "manager-launch: am start -n fallback"
+        tmo 12 run_in_ksu_ctx am start -n "$_pkg/.ui.MainActivity" -e section modules >/dev/null 2>&1
+        sleep 0.4
     fi
-    if tmo 3 pidof "$_pkg" >/dev/null 2>&1; then
-        log "manager opened: $_pkg"
-    else
-        log "WARN: manager 未開啟 ($_pkg)"
+    if [ -z "$(_mgr_pid)" ]; then
+        log "manager-launch: monkey fallback"
+        tmo 12 run_in_ksu_ctx monkey -p "$_pkg" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+        sleep 0.4
     fi
+    if [ -n "$(_mgr_pid)" ]; then
+        log "manager opened: $_pkg pid=$(_mgr_pid)"
+        return 0
+    fi
+    # 最後再試一次並把 am 的錯誤原文留下來，下一輪看日誌就知道是權限、intent 還是別的問題
+    _amerr=$(tmo 12 run_in_ksu_ctx am start -n "$_pkg/.ui.MainActivity" -e section modules 2>&1 | head -n 2 | tr '\n' '|')
+    log "WARN: manager 未開啟 ($_pkg) am=$_amerr"
+    sleep 0.5
+    if [ -n "$(_mgr_pid)" ]; then
+        log "manager opened (late): $_pkg"
+        return 0
+    fi
+    return 1
 }
+
 trap 'mark_done; exit 1' EXIT INT TERM
 
-log "=== deploy-ksu.sh start pid=$$ date=$(date) ==="
-log "DEPLOY_BUILD=5.1.9.3-detach ksu-ctx-exec wait-late-load no-selinux-touch insmod-dump"
+log "=== deploy-ksu.sh start pid=$$ date=$(date) mode=$DFROOT_MODE ==="
+log "DEPLOY_BUILD=5.1.9.5-post ksu-ctx-exec wait-late-load no-selinux-touch insmod-dump post-worker"
 
 # ---- sanity: worker must already be root ------------------------------------
 if [ "$(id -u 2>/dev/null || echo 0)" != "0" ]; then
@@ -242,7 +298,7 @@ if [ "$(id -u 2>/dev/null || echo 1)" != "0" ]; then
 fi
 log "root: uid=0 confirmed"
 log "PHASE manager"
-progress 60
+[ "$DFROOT_MODE" = "main" ] && progress 60
 
 # ---- manager package --------------------------------------------------------
 MGR_PKG=""
@@ -278,135 +334,171 @@ chcon u:object_r:system_file:s0 "$KSUD_INSTALL" 2>/dev/null
 log "ksud installed -> $KSUD_INSTALL"
 progress 70
 
-# ---- load the KernelSU module -----------------------------------------------
-if [ -x /vendor/bin/insmod ]; then
-    INSMOD=/vendor/bin/insmod
-elif [ -x /system/bin/insmod ]; then
-    INSMOD=/system/bin/insmod
-else
-    INSMOD=insmod
-fi
+# ---- 後段 worker：insmod → ksud late-load → 開管理器 ------------------------
+# 這裡整段都在 --post 模式的獨立 session 內跑。任何一步被卡住都不會拖住主殼，
+# 而且每一步都有 log，下次看 deploy.log / dfroot-deploy.log 就知道停在哪。
+post_phase() {
+    log "post worker alive pid=$$ ppid=$PPID mode=post"
+    echo "post:$$" > /data/local/tmp/dfroot-post.pid 2>/dev/null
 
-# 模組在 modinfo 裡註冊的名字是 kernelsu（不是 ksu），兩個都認。
-KSU_LOADED=0
-RC=1
-if tmo 2 grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null; then
-    log "kernelsu 模組已在核內（RAM-only，無法熱替換；要換 ko 請先重啟）"
-    KSU_LOADED=1
-    RC=0
-else
-    log "PHASE insmod"
-    log "insmod start ppid=$PPID"
-    rm -f "$STAGE/insmod.rc" "$STAGE/insmod.out"
-    # 模組 init 會把載入它的進程一起拖住、甚至連帶收掉，所以 insmod 一律丟到自己
-    # 的 session 裡：本腳本就算被殺，模組還是會載完（H0/uapi6 就是這樣活下來的）。
-    _ins="\"$INSMOD\" \"$KSUKO\" spoof_uname=0 >\"$STAGE/insmod.out\" 2>&1; echo RC=\$? >\"$STAGE/insmod.rc\""
-    if command -v setsid >/dev/null 2>&1; then
-        setsid sh -c "$_ins" < /dev/null > /dev/null 2>&1 &
+    # ---- load the KernelSU module -----------------------------------------------
+    if [ -x /vendor/bin/insmod ]; then
+        INSMOD=/vendor/bin/insmod
+    elif [ -x /system/bin/insmod ]; then
+        INSMOD=/system/bin/insmod
     else
-        sh -c "$_ins" < /dev/null > /dev/null 2>&1 &
+        INSMOD=insmod
     fi
-    # 完全不看子進程死活，只輪詢 /proc/modules；每秒一行心跳，腳本若被殺，
-    # 日誌會停在最後一次心跳，下次一眼看出它活到第幾秒。
-    _it=0
-    while [ "$_it" -lt 75 ]; do
-        if tmo 1 grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null; then
-            KSU_LOADED=1
-            RC=0
-            log "kernelsu is live after ${_it}00ms"
-            break
-        fi
-        _it=$((_it + 1))
-        [ $((_it % 10)) -eq 0 ] && log "insmod wait ${_it}00ms modules=no"
-        sleep 0.1
-    done
-    if [ "$KSU_LOADED" != "1" ]; then
-        RC=$(tr -dc '0-9' < "$STAGE/insmod.rc" 2>/dev/null)
-        [ -z "$RC" ] && RC=1
-        log "insmod not live after 7.5s rc=$RC"
-        log "insmod.out: $(tmo 2 sh -c 'tr "\n" "|" < "$1" | head -c 600' _ "$STAGE/insmod.out" 2>/dev/null)"
-        log "dmesg(insmod): $(tmo 5 sh -c "dmesg | grep -iE 'kernelsu|ksu|insmod|module' | tail -n 15" | tr '\n' '|')"
-    fi
-    [ -s "$STAGE/insmod.out" ] && log "insmod.out: $(tmo 2 sh -c 'tr "\n" "|" < "$1" | head -c 400' _ "$STAGE/insmod.out" 2>/dev/null)"
-    rm -f "$STAGE/insmod.rc" 2>/dev/null
-    if tmo 3 grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null; then
-        log "kernelsu is live"
+
+    # 模組在 modinfo 裡註冊的名字是 kernelsu（不是 ksu），兩個都認。
+    KSU_LOADED=0
+    RC=1
+    if tmo 2 grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null; then
+        log "kernelsu 模組已在核內（RAM-only，無法熱替換；要換 ko 請先重啟）"
         KSU_LOADED=1
         RC=0
+    else
+        log "PHASE insmod"
+        log "insmod start ppid=$PPID"
+        rm -f "$STAGE/insmod.rc" "$STAGE/insmod.out"
+        # 模組 init 會把載入它的進程一起拖住、甚至連帶收掉，所以 insmod 一律丟到自己
+        # 的 session 裡：本腳本就算被殺，模組還是會載完（H0/uapi6 就是這樣活下來的）。
+        _ins="\"$INSMOD\" \"$KSUKO\" spoof_uname=0 >\"$STAGE/insmod.out\" 2>&1; echo RC=\$? >\"$STAGE/insmod.rc\""
+        if command -v setsid >/dev/null 2>&1; then
+            setsid sh -c "$_ins" < /dev/null > /dev/null 2>&1 &
+        else
+            sh -c "$_ins" < /dev/null > /dev/null 2>&1 &
+        fi
+        # 完全不看子進程死活，只輪詢 /proc/modules；每秒一行心跳，腳本若被殺，
+        # 日誌會停在最後一次心跳，下次一眼看出它活到第幾秒。
+        _it=0
+        while [ "$_it" -lt 75 ]; do
+            if tmo 1 grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null; then
+                KSU_LOADED=1
+                RC=0
+                log "kernelsu is live after ${_it}00ms"
+                break
+            fi
+            _it=$((_it + 1))
+            [ $((_it % 10)) -eq 0 ] && log "insmod wait ${_it}00ms modules=no"
+            sleep 0.1
+        done
+        if [ "$KSU_LOADED" != "1" ]; then
+            RC=$(tr -dc '0-9' < "$STAGE/insmod.rc" 2>/dev/null)
+            [ -z "$RC" ] && RC=1
+            log "insmod not live after 7.5s rc=$RC"
+            log "insmod.out: $(tmo 2 sh -c 'tr "\n" "|" < "$1" | head -c 600' _ "$STAGE/insmod.out" 2>/dev/null)"
+            log "dmesg(insmod): $(tmo 5 sh -c "dmesg | grep -iE 'kernelsu|ksu|insmod|module' | tail -n 15" | tr '\n' '|')"
+        fi
+        [ -s "$STAGE/insmod.out" ] && log "insmod.out: $(tmo 2 sh -c 'tr "\n" "|" < "$1" | head -c 400' _ "$STAGE/insmod.out" 2>/dev/null)"
+        rm -f "$STAGE/insmod.rc" 2>/dev/null
+        if tmo 3 grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null; then
+            log "kernelsu is live"
+            KSU_LOADED=1
+            RC=0
+        fi
     fi
-fi
-progress 80
+    progress 80
 
-# 模組一進核就先落一版 marker：後面 ksud late-load 若把腳本帶走，App 也不會
-# 誤判成失敗（模組在核，KSU 自己就會把 /data/adb/ksud 拉起來）。
-if [ "$KSU_LOADED" = "1" ]; then
-    _early="DEPLOY_DONE $(date) result=pending module=live"
-    write_stage_text "$MIRROR_DONE" "$_early"
-    write_stage_text "$DONE_MARKER" "$_early"
-    fix_stage_file "$DONE_MARKER"
-    chmod 0666 "$DONE_MARKER" 2>/dev/null || true
-    log "early marker: module live, pending ksud late-load"
-fi
+    # 模組一進核就先落一版 marker：後面 ksud late-load 若把腳本帶走，App 也不會
+    # 誤判成失敗（模組在核，KSU 自己就會把 /data/adb/ksud 拉起來）。
+    if [ "$KSU_LOADED" = "1" ]; then
+        _early="DEPLOY_DONE $(date) result=pending module=live"
+        write_stage_text "$MIRROR_DONE" "$_early"
+        write_stage_text "$DONE_MARKER" "$_early"
+        fix_stage_file "$DONE_MARKER"
+        chmod 0666 "$DONE_MARKER" 2>/dev/null || true
+        log "early marker: module live, pending ksud late-load"
+    fi
 
-# 模組沒進核就別往下跑：ksud late-load 拿不到模組會再卡一輪，還多花 45 秒。
-if [ "$KSU_LOADED" != "1" ]; then
-    log "ERROR: kernelsu module 未載入（ko=$(basename "$KSUKO")），跳過 ksud late-load"
-    log "dmesg(mod): $(tmo 5 sh -c "dmesg | grep -iE 'kernelsu|ksu|disagrees|module_layout|invalid|Unknown symbol' | tail -n 12" | tr '\n' '|')"
-    RESULT=failed
-    mark_done
-    trap - EXIT INT TERM
-    exit 1
-fi
+    # 模組沒進核就別往下跑：ksud late-load 拿不到模組會再卡一輪，還多花 45 秒。
+    if [ "$KSU_LOADED" != "1" ]; then
+        log "ERROR: kernelsu module 未載入（ko=$(basename "$KSUKO")），跳過 ksud late-load"
+        log "dmesg(mod): $(tmo 5 sh -c "dmesg | grep -iE 'kernelsu|ksu|disagrees|module_layout|invalid|Unknown symbol' | tail -n 12" | tr '\n' '|')"
+        RESULT=failed
+        mark_done
+        return 1
+    fi
 
-# ---- ksud late-load (in u:r:ksu:s0 context, pre-created stage logs & waited)
-log "PHASE zygote-env"
-adopt_zygote_env
+    # ---- ksud late-load (in u:r:ksu:s0 context, pre-created stage logs & waited)
+    log "PHASE zygote-env"
+    adopt_zygote_env
 
-KSUD_BIN="$KSUD_INSTALL"
-[ -x "$KSUD_BIN" ] || KSUD_BIN="$KSUD"
+    # 保險啟動器：模組進核後 worker 若在後面幾步被帶走，這個獨立小工會在 6 秒後
+    # 看管理器在不在，不在就自己開；已在跑就不動（免得關掉使用者正在看的畫面）。
+    if command -v setsid >/dev/null 2>&1; then
+        setsid sh -c 'sleep 6; p="$1"; [ -n "$(pidof "$p" 2>/dev/null)" ] && exit 0; exec am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$p" -e section modules --activity-clear-task' _ "$MGR_PKG" < /dev/null > /dev/null 2>&1 &
+        log "post: 6s 保險啟動器已排入 pid=$!"
+    fi
 
-log "PHASE ksud-spawn"
-run_in_ksu_ctx "$KSUD_BIN" late-load --allow-shell --package-name "$MGR_PKG" >>"$STAGE/ksud.log" 2>&1
-KSUD_RC=$?
-if [ "$KSUD_RC" != "0" ] && grep -qiE 'unexpected argument|unrecognized|unknown.*allow-shell' "$STAGE/ksud.log" 2>/dev/null; then
-    # 僅在舊版 ksud 明確拒認 --allow-shell CLI 參數時退回無該旗標重試，避免其他失敗重複執行 late-load。
-    run_in_ksu_ctx "$KSUD_BIN" late-load --package-name "$MGR_PKG" >>"$STAGE/ksud.log" 2>&1
+    KSUD_BIN="$KSUD_INSTALL"
+    [ -x "$KSUD_BIN" ] || KSUD_BIN="$KSUD"
+
+    log "PHASE ksud-spawn"
+    tmo 40 run_in_ksu_ctx "$KSUD_BIN" late-load --allow-shell --package-name "$MGR_PKG" >>"$STAGE/ksud.log" 2>&1
     KSUD_RC=$?
-fi
-log "ksud late-load spawn rc=$KSUD_RC"
-
-# ksud late-load calls daemonize(false); wait for the daemonized worker to finish.
-_waited=0
-_max_wait=30
-sleep 0.2
-while is_late_load_running; do
-    _waited=$((_waited + 1))
-    if [ "$_waited" -ge "$_max_wait" ]; then
-        log "WARN: ksud late-load still running after 3s, continuing"
-        break
+    if [ "$KSUD_RC" != "0" ] && grep -qiE 'unexpected argument|unrecognized|unknown.*allow-shell' "$STAGE/ksud.log" 2>/dev/null; then
+        # 僅在舊版 ksud 明確拒認 --allow-shell CLI 參數時退回無該旗標重試，避免其他失敗重複執行 late-load。
+        tmo 40 run_in_ksu_ctx "$KSUD_BIN" late-load --package-name "$MGR_PKG" >>"$STAGE/ksud.log" 2>&1
+        KSUD_RC=$?
     fi
-    sleep 0.1
-done
-log "ksud late-load wait finished (ticks=$_waited)"
-progress 90
+    log "ksud late-load spawn rc=$KSUD_RC"
 
-# ---- stop stale manager before cold start ----------------------------
-log "PHASE health"
-health_report
+    # ksud late-load calls daemonize(false); wait for the daemonized worker to finish.
+    _waited=0
+    _max_wait=30
+    sleep 0.2
+    while is_late_load_running; do
+        _waited=$((_waited + 1))
+        if [ "$_waited" -ge "$_max_wait" ]; then
+            log "WARN: ksud late-load still running after 3s, continuing"
+            break
+        fi
+        sleep 0.1
+    done
+    log "ksud late-load wait finished (ticks=$_waited)"
+    progress 90
 
-# ---- bring the manager up against the freshly loaded module -----------------
-log "PHASE manager-launch"
-launch_manager "$MGR_PKG"
-if [ "$_k" = "yes" ] || [ "$KSU_LOADED" = "1" ]; then
-    RESULT=ok
-    mark_done
-    progress 100
-    trap - EXIT INT TERM
-    exit 0
-else
-    log "ERROR: kernelsu module not loaded in /proc/modules (insmod rc=${RC:-?})"
-    RESULT=failed
-    mark_done
-    trap - EXIT INT TERM
-    exit 1
+    log "PHASE health"
+    health_report
+
+    # ---- bring the manager up against the freshly loaded module -----------------
+    log "PHASE manager-launch"
+    launch_manager "$MGR_PKG"
+    if [ "$_k" = "yes" ] || [ "$KSU_LOADED" = "1" ]; then
+        RESULT=ok
+        mark_done
+        progress 100
+        return 0
+    else
+        log "ERROR: kernelsu module not loaded in /proc/modules (insmod rc=${RC:-?})"
+        RESULT=failed
+        mark_done
+        return 1
+    fi
+}
+
+# ---- 分流 -------------------------------------------------------------------
+if [ "$DFROOT_MODE" = "post" ]; then
+    post_phase
+    exit $?
 fi
+
+# ---- 主模式：把後段丟進獨立 session，然後自己退出 ---------------------------
+# 主殼只活到這裡。insmod 之後的工作全部歸 worker：模組進核那一刻主殼被收掉也不影響。
+log "PHASE post-spawn"
+rm -f "$STAGE/post.out" 2>/dev/null
+_self="$STAGE/deploy-magisk.sh"
+[ -f "$_self" ] || _self="$0"
+if command -v setsid >/dev/null 2>&1; then
+    setsid sh "$_self" --post < /dev/null >>"$STAGE/post.out" 2>&1 &
+else
+    sh "$_self" --post < /dev/null >>"$STAGE/post.out" 2>&1 &
+fi
+POST_PID=$!
+echo "$POST_PID" > "$STAGE/deploy.post.pid" 2>/dev/null
+log "post worker spawned pid=$POST_PID（insmod/ksud/管理器都歸它）"
+sleep 0.3
+log "PHASE main-exit（後段由 worker 接手，done marker 也由它寫）"
+trap - EXIT INT TERM
+exit 0
