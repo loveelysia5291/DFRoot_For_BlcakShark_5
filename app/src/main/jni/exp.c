@@ -18,7 +18,10 @@
 #include <poll.h>
 #include <signal.h>
 #include <time.h>
+#include <elf.h>
 #include "aes256.h"
+/* 4.19 各 kernel build 的 vermagic 與 __versions CRC（tools/gen_kernel_profile.py 產生） */
+#include "kernel_profiles.h"
 
 #define eos(s) (s + strlen(s))
 
@@ -1047,6 +1050,93 @@ static void align_ko_vermagic(char *buf, size_t len) {
     }
 }
 
+/* ---- 4.19 modversions CRC 改寫 -------------------------------------------------
+ *
+ * 4.19 的 kernel 開了 CONFIG_MODVERSIONS：載入時核心拿 ko 的 __versions 逐筆比對
+ * 自己的 __kcrctab，只要 module_layout 這筆不對就直接退回（invoke_mod_init 不會跑，
+ * 所以連 dfk 節點都不會出現、也沒有 vermagic 警告可看，表面只看到 insmod timeout）。
+ *
+ * 同一棵 kona 4.19.113 底子被切成兩個 ABI 家族：
+ *   A 家族 g957c7e270183 / g1ed58dd8e3ec   ← 內嵌這顆 ko 就是照它編的
+ *   B 家族 gfd92aff73417  / g35d66f37c1f3   ← 16 筆裡有 10 筆不同
+ * 兩家族只有 data 段符號的 CRC 不同，代碼段符號全部相同，所以同一顆 ko 換掉
+ * __versions 就能在 B 家族載入，不必重新編一棵（也編不出來，B 家族的
+ * Module.symvers 不在任何 repo 裡）。
+ *
+ * __versions 的每一筆是 struct modversion_info { unsigned long crc; char name[56]; }
+ * = 64 B（64 位元 kernel），crc 在 offset 0，名字在 offset 8。
+ */
+#define MODVER_ENTRY 64
+
+static unsigned int rd_le32(const unsigned char *p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static void wr_le32(unsigned char *p, unsigned int v) {
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+    p[2] = (unsigned char)((v >> 16) & 0xff);
+    p[3] = (unsigned char)((v >> 24) & 0xff);
+}
+
+/* 把內嵌 ko 的 __versions 改成這台 kernel 的 CRC。沒有對應 profile 就不動（回 -1）。 */
+static int patch_ko_versions(char *buf, size_t len) {
+    struct utsname u;
+    if (uname(&u) != 0) return -1;
+    const struct kprof *kp = kp_find(u.release);
+    if (!kp) {
+        printf("crc: no profile for %s, blob CRCs left as-is\n", u.release);
+        return -1;
+    }
+    if (len < sizeof(Elf64_Ehdr)) return -1;
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)buf;
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0) {
+        printf("crc: blob is not ELF, skipped\n");
+        return -1;
+    }
+    if (eh->e_shentsize != sizeof(Elf64_Shdr) || eh->e_shnum == 0 ||
+        eh->e_shstrndx >= eh->e_shnum)
+        return -1;
+    if ((size_t)eh->e_shoff + (size_t)eh->e_shnum * sizeof(Elf64_Shdr) > len) return -1;
+
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(const void *)(buf + eh->e_shoff);
+    const Elf64_Shdr *shs = &sh[eh->e_shstrndx];
+    if (shs->sh_offset + shs->sh_size > len) return -1;
+    const char *shstr = buf + shs->sh_offset;
+
+    for (int i = 0; i < (int)eh->e_shnum; i++) {
+        if (strcmp(shstr + sh[i].sh_name, "__versions") != 0) continue;
+        if (sh[i].sh_offset + sh[i].sh_size > len) return -1;
+
+        unsigned char *base = (unsigned char *)buf + sh[i].sh_offset;
+        int total = (int)(sh[i].sh_size / MODVER_ENTRY), patched = 0, unknown = 0;
+
+        for (int k = 0; k < total; k++) {
+            unsigned char *e = base + (size_t)k * MODVER_ENTRY;
+            char name[57];
+            memcpy(name, e + 8, 56);
+            name[56] = '\0';
+
+            int hit = -1;
+            for (int j = 0; j < KP_NC; j++)
+                if (strcmp(name, KP_CRC_NAMES[j]) == 0) { hit = j; break; }
+            if (hit < 0) { unknown++; continue; }
+
+            unsigned int crc = rd_le32(e);
+            if (crc == kp->crc[hit]) continue;
+            wr_le32(e, kp->crc[hit]);
+            printf("crc: %s 0x%08x -> 0x%08x\n", name, crc, kp->crc[hit]);
+            patched++;
+        }
+        printf("crc: %s [%s] patched %d/%d%s\n", u.release, kp->rel, patched, total,
+               unknown ? " (unknown names skipped)" : "");
+        return 0;
+    }
+    printf("crc: blob has no __versions section\n");
+    return -1;
+}
+
 static int patch_ko(void) {
     int andr = 0, major = 0, minor = 0;
     if (read_device_versions(&andr, &major, &minor) != 0) {
@@ -1065,8 +1155,10 @@ static int patch_ko(void) {
     char *orig = malloc(len);
     if (!orig) { printf("patch: %s - original alloc failed\n", libcxx_ko_target); free(buf); return -1; }
     printf("patch: %s <- dfroot.ko (%zu bytes)\n", libcxx_ko_target, len);
-    if (major == 4 && minor == 19)
+    if (major == 4 && minor == 19) {
         align_ko_vermagic(buf, len);
+        patch_ko_versions(buf, len);
+    }
     size_t restorable = 0;
     int ret = patch_file_cbc_ex(libcxx_ko_target, buf, len, 0, 1,
                                 orig, len, &restorable);
