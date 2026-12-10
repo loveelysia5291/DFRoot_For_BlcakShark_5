@@ -210,7 +210,23 @@ HEALTH manager=$MGR_PKG"
     # init_mm/kvo/memstart），用來跟 KSU 印的 kvo 對帳。
     log "HEALTH dfroot_probe: $(tmo 3 sh -c "head -c 256 /data/local/tmp/dfroot-probe.bin 2>/dev/null | tr -d '\0' | head -n1")"
 }
-
+launch_manager() {
+    _pkg="$1"
+    run_in_ksu_ctx am force-stop "$_pkg" >/dev/null 2>&1 || true
+    sleep 0.3
+    run_in_ksu_ctx am start -a android.intent.action.MAIN \
+        -c android.intent.category.LAUNCHER -p "$_pkg" \
+        -e section modules --activity-clear-task >/dev/null 2>&1
+    sleep 0.3
+    if ! tmo 3 pidof "$_pkg" >/dev/null 2>&1; then
+        run_in_ksu_ctx monkey -p "$_pkg" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+    fi
+    if tmo 3 pidof "$_pkg" >/dev/null 2>&1; then
+        log "manager opened: $_pkg"
+    else
+        log "WARN: manager 未開啟 ($_pkg)"
+    fi
+}
 trap 'mark_done; exit 1' EXIT INT TERM
 
 log "=== deploy-ksu.sh start pid=$$ date=$(date) ==="
@@ -375,11 +391,12 @@ log "ksud late-load wait finished (ticks=$_waited)"
 progress 90
 
 # ---- stop stale manager before cold start ----------------------------
-log "PHASE force-stop"
-run_in_ksu_ctx am force-stop "$MGR_PKG" >/dev/null 2>&1 || true
-
 log "PHASE health"
 health_report
+
+# ---- bring the manager up against the freshly loaded module -----------------
+log "PHASE manager-launch"
+launch_manager "$MGR_PKG"
 if [ "$_k" = "yes" ] || [ "$KSU_LOADED" = "1" ]; then
     RESULT=ok
     mark_done
