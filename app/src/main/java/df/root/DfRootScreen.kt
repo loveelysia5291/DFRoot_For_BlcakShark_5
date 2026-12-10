@@ -163,6 +163,7 @@ data class DfRootUiState(
     val running: Boolean = false,
     val rooted: Boolean = false,
     val hooked: Boolean = false,
+    val deployFailed: Boolean = false,
     val managerAvailable: Boolean = false,
     val selectedSuManager: String? = null,
     val suManagerList: List<SuManagerItem> = emptyList(),
@@ -322,8 +323,8 @@ private fun HomeScreen(
     val unsupported419 = k419 && !state.deviceSupported && !state.testOffsetEnabled
 
     val isSuccess = state.rooted
-    val isFailed = !state.running && !state.hooked && !state.rooted &&
-            (state.status.contains("失敗") || state.status.contains("failed") || state.status.contains("錯誤"))
+    val isFailed = !state.running && !state.rooted && (state.deployFailed ||
+            (!state.hooked && (state.status.contains("失敗") || state.status.contains("failed") || state.status.contains("錯誤"))))
 
     val targetProgress = when {
         isSuccess -> 1f
@@ -339,7 +340,7 @@ private fun HomeScreen(
 
     val headlineText = when {
         isSuccess -> "部署成功"
-        isFailed -> "注入失敗"
+        isFailed -> "部署失敗"
         state.hooked -> "部署進行中"
         state.running -> "部署中"
         unsupported419 -> "暫不支持此設備"
@@ -367,13 +368,14 @@ private fun HomeScreen(
 
     val managerOk = !k419 || state.managerStatus == ExploitRunner.MGR_OK
     val managerBlockedReason = when {
+        state.deployFailed -> "部署失敗"
         unsupported419 -> "暫不支持此設備"
         !k419 -> null
         state.managerStatus == ExploitRunner.MGR_MISSING -> "未安裝官方管理器"
         else -> null
     }
     val rootButtonEnabled = !state.running && !state.hooked && !state.rooted &&
-            !unsupported419 && state.selectedSuManager != null && managerOk
+            !state.deployFailed && !unsupported419 && state.selectedSuManager != null && managerOk
 
     BoxWithConstraints(
         modifier = Modifier.fillMaxSize(),
@@ -629,8 +631,8 @@ private fun HomeScreen(
                         text = when {
                             state.running -> "部署中…"
                             state.rooted -> "已於本次開機 Root"
-                            state.selectedSuManager == null -> "請先選擇 SU 管理器"
                             managerBlockedReason != null -> managerBlockedReason
+                            state.selectedSuManager == null -> "請先選擇 SU 管理器"
                             else -> "啟動 Root"
                         },
                         style = MiuixTheme.textStyles.button,

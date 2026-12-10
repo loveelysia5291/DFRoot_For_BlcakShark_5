@@ -37,6 +37,7 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
     private var running by mutableStateOf(false)
     private var rooted by mutableStateOf(false)
     private var hooked by mutableStateOf(false)
+    private var deployFailed by mutableStateOf(false)
     private var managerAvailable by mutableStateOf(false)
     private var selectedSuManager by mutableStateOf<String?>(null)
     private var suManagerList by mutableStateOf<List<SuManagerItem>>(emptyList())
@@ -75,6 +76,7 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
                     running = running,
                     rooted = rooted,
                     hooked = hooked,
+                    deployFailed = deployFailed,
                     managerAvailable = managerAvailable,
                     selectedSuManager = selectedSuManager,
                     suManagerList = suManagerList,
@@ -213,6 +215,11 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
     private fun startRoot() {
         // Single-flight guard: the runner must not be entered twice.
         if (running) return
+        val deCtx = createDeviceProtectedStorageContext()
+        if (ExploitRunner.getDeployState(deCtx) != ExploitRunner.STATE_IDLE) {
+            updateRunButton()
+            return
+        }
         if (ExploitRunner.isKernel419() && !testOffsetEnabled && !ExploitRunner.isSupported419Device()) {
             Toast.makeText(this, "暫不支持此設備", Toast.LENGTH_SHORT).show()
             return
@@ -229,6 +236,7 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
             }
         }
         running = true
+        deployFailed = false
         progress = 0f
         logBuilder.setLength(0)
         output = ""
@@ -237,33 +245,41 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
     }
 
     private fun runExploit() {
+        val deCtx = createDeviceProtectedStorageContext()
         try {
-            val rc = ExploitRunner.run(createDeviceProtectedStorageContext(), this)
+            val rc = ExploitRunner.run(deCtx, this)
+            val mutexLocked = rc != 0 && ExploitRunner.isMutexLockedThisBoot(deCtx)
             val msg = when (rc) {
                 0 -> "部署成功"
-                1 -> "DFRoot：失敗 — 部署失敗（請查看紀錄）"
-                2 -> "DFRoot：失敗 — 請檢查 logcat 與 dmesg"
-                else -> "DFRoot：失敗 — 檔案修補失敗"
+                1 -> if (mutexLocked) "Hook失敗" else "DFRoot：失敗 — 部署失敗（請查看紀錄）"
+                2 -> if (mutexLocked) "Hook失敗" else "DFRoot：失敗 — 請檢查 logcat 與 dmesg"
+                else -> if (mutexLocked) "Hook失敗" else "DFRoot：失敗 — 檔案修補失敗"
             }
             mMain.post {
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                Toast.makeText(this, if (rc == 0) "部署成功" else if (mutexLocked) "部署失敗：Hook失敗" else msg, Toast.LENGTH_LONG).show()
                 if (rc == 0) {
                     status = ""
                     progress = 1f
                     rooted = true
                     hooked = false
+                    deployFailed = false
                     managerAvailable = true
                 } else {
                     status = msg
                     rooted = false
+                    hooked = false
+                    deployFailed = mutexLocked
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "exploit exception", e)
             report("\n例外：$e\n")
+            val mutexLocked = ExploitRunner.isMutexLockedThisBoot(deCtx)
             mMain.post {
-                status = "DFRoot：失敗 — 例外：${e.message}"
+                status = if (mutexLocked) "Hook失敗" else "DFRoot：失敗 — 例外：${e.message}"
                 rooted = false
+                hooked = false
+                deployFailed = mutexLocked
             }
         } finally {
             mMain.post {
@@ -276,8 +292,11 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
     }
 
     private fun updateRunButton(keepStatus: Boolean = false) {
-        hooked = File("/proc/dfroot_su").exists()
-        rooted = ExploitRunner.isDeployedThisBoot(createDeviceProtectedStorageContext())
+        val deCtx = createDeviceProtectedStorageContext()
+        val deployState = ExploitRunner.getDeployState(deCtx)
+        rooted = deployState == ExploitRunner.STATE_SUCCESS
+        deployFailed = deployState == ExploitRunner.STATE_FAILED
+        hooked = deployState == ExploitRunner.STATE_RUNNING
         managerAvailable = selectedSuManager != null || ExploitRunner.managerPackage() != null
         deviceSupported = !ExploitRunner.isKernel419() || ExploitRunner.isSupported419Device()
         testOffsetEnabled = ExploitRunner.isTestOffsetEnabled(this)
@@ -293,10 +312,14 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
         // fall back to 0% when the app is reopened.
         if (rooted) {
             hooked = false
+            deployFailed = false
             progress = 1f
             status = ""
+        } else if (deployFailed) {
+            hooked = false
+            status = "Hook失敗"
         }
-        if (running || keepStatus || rooted) return
+        if (running || keepStatus || rooted || deployFailed) return
         status = when {
             hooked -> "Hook 運作中（部署進行中）"
             ExploitRunner.isKernel419() && !deviceSupported && !testOffsetEnabled ->
