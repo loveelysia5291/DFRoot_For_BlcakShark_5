@@ -179,36 +179,6 @@ static const struct file_operations su_proc_fops = {
     .write = su_proc_write,
 };
 
-/* --- kernel-side file copy (no exec, bypasses CONFIG_STATIC_USERMODEHELPER) */
-static int kernel_copy_file(const char *src, const char *dst, umode_t mode)
-{
-    struct file *in, *out;
-    loff_t off_in = 0, off_out = 0;
-    char kbuf[2048];   /* stack; kernel stack on arm64 is 16K */
-    ssize_t r;
-    int ret = 0;
-
-    in = filp_open(src, O_RDONLY, 0);
-    if (IS_ERR(in))
-        return PTR_ERR(in);
-    out = filp_open(dst, O_CREAT | O_WRONLY | O_TRUNC, mode);
-    if (IS_ERR(out)) {
-        ret = PTR_ERR(out);
-        goto close_in;
-    }
-    for (;;) {
-        r = kernel_read(in, kbuf, sizeof(kbuf), &off_in);
-        if (r < 0) { ret = r; break; }
-        if (r == 0) break;
-        r = kernel_write(out, kbuf, r, &off_out);
-        if (r < 0) { ret = r; break; }
-    }
-    filp_close(out, NULL);
-close_in:
-    filp_close(in, NULL);
-    return ret;
-}
-
 /* --- offset probe: dump raw task_struct/cred blobs for offline offset match -- */
 #define PROBE_BLOB 0x900
 
@@ -415,16 +385,11 @@ static int __nocfi __init dfroot_init(void)
     km_touch("/dev/dfk4");
 
     {
-        int dep_ret;
         static const char *markers[] = {
             "/dev/dfm0", "/dev/dfm1", "/dev/dfm2",
             "/dev/dfm3", "/dev/dfm5", "/dev/dfm6"
         };
         int i;
-
-        dep_ret = kernel_copy_file("/data/local/tmp/su-client",
-                                   "/data/local/tmp/su", 0755);
-        pr_info("dfroot: su client deployed (ret=%d)\n", dep_ret);
 
         for (i = 0; i < 6; i++) {
             struct file *mf = filp_open(markers[i],

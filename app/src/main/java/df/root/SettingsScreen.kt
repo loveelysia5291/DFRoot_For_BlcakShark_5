@@ -100,7 +100,7 @@ fun SettingsScreen(
             HorizontalDivider()
             BasicComponent(
                 title = "注入方式",
-                summary = "KernelSU（LKM，" + System.getProperty("os.version", "?") + "）",
+                summary = "KernelSU（LKM，$kernelVersion）",
             )
         }
 

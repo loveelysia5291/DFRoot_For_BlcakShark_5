@@ -42,7 +42,6 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
     private var selectedSuManager by mutableStateOf<String?>(null)
     private var suManagerList by mutableStateOf<List<SuManagerItem>>(emptyList())
     private var managerStatus by mutableStateOf(ExploitRunner.MGR_OK)
-    private var managerVersion by mutableStateOf("")
     private var output by mutableStateOf("")
     private var testOffsetEnabled by mutableStateOf(false)
     private var selectedOffsetModel by mutableStateOf(ExploitRunner.DEFAULT_OFFSET_MODEL)
@@ -81,7 +80,6 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
                     selectedSuManager = selectedSuManager,
                     suManagerList = suManagerList,
                     managerStatus = managerStatus,
-                    managerVersion = managerVersion,
                     output = output,
                     testOffsetEnabled = testOffsetEnabled,
                     selectedOffsetModel = selectedOffsetModel,
@@ -305,9 +303,6 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
         // own manager selection flow untouched.
         val mc = if (ExploitRunner.isKernel419()) ExploitRunner.checkManager(this) else null
         managerStatus = mc?.status ?: ExploitRunner.MGR_OK
-        managerVersion = if (mc != null && mc.versionName != null) {
-            "${mc.versionName} (${mc.versionCode})"
-        } else ""
         // A successful deploy survives until the next boot, so the bar must not
         // fall back to 0% when the app is reopened.
         if (rooted) {
@@ -320,12 +315,12 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
             status = "Hook失敗"
         }
         if (running || keepStatus || rooted || deployFailed) return
+        val suVer = if (mc != null) (mc.versionName ?: "unknown") else ExploitRunner.displayVersion(this)
         status = when {
             hooked -> "Hook 運作中（部署進行中）"
             ExploitRunner.isKernel419() && !deviceSupported && !testOffsetEnabled ->
                 "暫不支持此設備"
-            else -> "KernelSU ${ExploitRunner.displayVersion(this)}｜核心：" +
-                System.getProperty("os.version", "?")
+            else -> "KernelSU $suVer｜核心：" + System.getProperty("os.version", "?")
         }
     }
 

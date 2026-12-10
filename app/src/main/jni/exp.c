@@ -834,8 +834,7 @@ extern char splice_helper_start[], splice_helper_end[];
 
 struct KoImage { int android_release, kver_major, kver_minor; const char *start, *end; };
 
-/* 4.19 的三顆 LKM 位址表各自綁一顆 kernel build：
- * The 4.19 LKM is one shared image: the module resolves symbols by name via
+/* The 4.19 LKM is one shared image: the module resolves symbols by name via
  * kallsyms_lookup_name (static table only as fallback), so PAR-H0 / PAR-A0 /
  * PRS-A0 all load the same blob; only the vermagic release token is rewritten
  * per device before insmod. */
@@ -866,6 +865,12 @@ static int read_device_versions(int *andr, int *major, int *minor) {
     struct utsname u;
     if (uname(&u) != 0) return -1;
     if (sscanf(u.release, "%d.%d", major, minor) != 2) return -1;
+    /* select_ko_image() returns the single 4.19 image without using android_release;
+     * skip spawning `getprop` on 4.19 kernels where uname -r lacks an android token. */
+    if (*major == 4 && *minor == 19) {
+        *andr = 12;
+        return 0;
+    }
     const char *m = strstr(u.release, "android");
     if (!m) {
         printf("uname -r is missing Android version, trying getprop\n");

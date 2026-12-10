@@ -45,8 +45,8 @@ android {
         applicationId = "df.root"
         minSdk = 31
         targetSdk = 37
-        versionCode = 510
-        versionName = "5.1-beta"
+        versionCode = 519
+        versionName = "5.1.9-slim"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -169,8 +169,6 @@ data class DfRootUiState(
     val suManagerList: List<SuManagerItem> = emptyList(),
     /** ExploitRunner.MGR_* status for the pinned official manager build. */
     val managerStatus: Int = ExploitRunner.MGR_OK,
-    /** Human-readable actual manager version, shown when mismatched. */
-    val managerVersion: String = "",
     val output: String = "",
     val testOffsetEnabled: Boolean = false,
     val selectedOffsetModel: String = ExploitRunner.DEFAULT_OFFSET_MODEL,

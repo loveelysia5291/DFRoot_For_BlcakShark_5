@@ -1,16 +1,16 @@
 #!/system/bin/sh
 # ==============================================================================
-# DFRoot -> KernelSU late-load deployment (Black Shark 5, SHARK PAR-H0)
+# DFRoot -> KernelSU late-load deployment (Black Shark 4/5, SHARK 4.19)
 # kernel 4.19.113-perf, non-GKI, RAM-only.
 #
-# Build: offfix49
+# Build: 5.1.9-slim
 #   1. Transitions ksud into u:r:ksu:s0 via /proc/self/attr/exec before exec.
-#   2. Redirects ksud/am output to /dev/null (NOT /data/local/tmp) so SELinux
-#      Enforcing cannot fail shell redirection and skip executing ksud/am.
-#   3. Waits for the daemonized `ksud late-load` process to finish (up to 15s).
-#   4. Attempts fallback `am force-stop` + `am start` (with `monkey` fallback)
-#      if the Manager is not running.
-#   5. Restores SELinux to Enforcing if still Permissive after late-load.
+#   2. Directs ksud log into pre-created $STAGE/ksud.log (not /data/local/tmp)
+#      while keeping stdout/stderr on /dev/null for am commands.
+#   3. Waits for the daemonized `ksud late-load` process to finish (up to 3s).
+#   4. Forces the Manager to restart so it picks up the new kernel side.
+#   5. Never touches SELinux enforcing: ksu restores it on its own
+#      (dmesg: defer_enforcing ... services event primary, 60s safety net).
 #   6. Restores $DONE_MARKER permissions/owner to match $STAGE in mark_done()
 #      to prevent uninstall code 39 / mkdirs failed on reinstall.
 # ==============================================================================
@@ -57,18 +57,36 @@ DONE_WRITTEN=0
 : > "$PROGRESS_FILE" 2>/dev/null || rm -f "$PROGRESS_FILE" 2>/dev/null
 rm -f "$LOG2" 2>/dev/null
 
+# 預先快取 timeout 可用性與 $STAGE 的擁有者 / SELinux context，避免每次 progress() 重複查詢
+if command -v timeout >/dev/null 2>&1; then
+    _HAS_TMO=1
+else
+    _HAS_TMO=0
+fi
+_STAGE_OWNER=$(stat -c '%u:%g' "$STAGE" 2>/dev/null)
+_STAGE_CTX=$(ls -dZ "$STAGE" 2>/dev/null | awk '{print $1}')
+
+# 讀 /proc/<pid>/cmdline 有機會卡在 D 狀態的進程上，一卡住整支腳本就沒有輸出。
+# 所有會碰 /proc 或外部二進位的探測都包一層 timeout，寧可拿空值也不要掛掉。
+tmo() {
+    _t=$1; shift
+    if [ "$_HAS_TMO" = "1" ]; then
+        timeout "$_t" "$@"
+    else
+        "$@"
+    fi
+}
+
 # Fix ownership, permissions, and SELinux context of files inside $STAGE so the
 # app can always read them under SELinux Enforcing and uninstall never fails.
 fix_stage_file() {
     _f="$1"
     [ -e "$_f" ] || return 0
     chmod 0644 "$_f" 2>/dev/null || run_in_ksu_ctx chmod 0644 "$_f" 2>/dev/null || true
-    _owner=$(stat -c '%u:%g' "$STAGE" 2>/dev/null)
-    [ -n "$_owner" ] && { chown "$_owner" "$_f" 2>/dev/null || run_in_ksu_ctx chown "$_owner" "$_f" 2>/dev/null || true; }
-    _ctx=$(ls -dZ "$STAGE" 2>/dev/null | awk '{print $1}')
-    case "$_ctx" in
+    [ -n "$_STAGE_OWNER" ] && { chown "$_STAGE_OWNER" "$_f" 2>/dev/null || run_in_ksu_ctx chown "$_STAGE_OWNER" "$_f" 2>/dev/null || true; }
+    case "$_STAGE_CTX" in
         u:object_r:*)
-            chcon "$_ctx" "$_f" 2>/dev/null || run_in_ksu_ctx chcon "$_ctx" "$_f" 2>/dev/null || true
+            chcon "$_STAGE_CTX" "$_f" 2>/dev/null || run_in_ksu_ctx chcon "$_STAGE_CTX" "$_f" 2>/dev/null || true
             ;;
     esac
 }
@@ -96,12 +114,12 @@ log() {
 # Inherit zygote environ (BOOTCLASSPATH, etc.) so ksud and `am` can run;
 # the root worker otherwise runs with a minimal environment.
 adopt_zygote_env() {
-    _z=$(pidof zygote64 zygote 2>/dev/null | awk '{print $1; exit}')
+    _z=$(tmo 2 pidof zygote64 zygote 2>/dev/null | awk '{print $1; exit}')
     if [ -z "$_z" ]; then
         return 1
     fi
     _env=/data/local/tmp/dfroot.zygote.env.$$
-    if ! tr '\0' '\n' < "/proc/$_z/environ" > "$_env" 2>/dev/null; then
+    if ! tmo 2 sh -c 'tr "\0" "\n" < "$1" > "$2"' _ "/proc/$_z/environ" "$_env" 2>/dev/null; then
         rm -f "$_env" 2>/dev/null
         return 1
     fi
@@ -125,53 +143,19 @@ run_in_ksu_ctx() {
 }
 
 # Check whether any daemonized `ksud late-load` process is still running.
+# 先用 pidof ksud 鎖定目標 PID，再對該進程 cmdline 做 tmo + tr '\0' ' '，
+# 避開掃描全部 /proc/[0-9]* 觸發大量 fork/D 狀態，也避免 Bionic regex 在 \0 截斷。
 is_late_load_running() {
-    for _p in /proc/[0-9]*; do
-        [ -r "$_p/cmdline" ] || continue
-        _cmd=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null)
+    for _p in $(tmo 2 pidof ksud 2>/dev/null); do
+        _cmd=$(tmo 1 head -c 512 "/proc/$_p/cmdline" 2>/dev/null | tr '\0' ' ')
         case "$_cmd" in
-            *ksud*late-load*)
-                return 0
-                ;;
+            *late-load*) return 0 ;;
         esac
     done
     return 1
 }
 
-# Read current SELinux enforcing state (returns 1 for Enforcing, 0 for Permissive).
-get_selinux_enforce() {
-    if [ -r /sys/fs/selinux/enforce ]; then
-        cat /sys/fs/selinux/enforce 2>/dev/null
-    elif command -v getenforce >/dev/null 2>&1; then
-        case "$(getenforce 2>/dev/null)" in
-            Enforcing|1) echo 1 ;;
-            *) echo 0 ;;
-        esac
-    else
-        echo unknown
-    fi
-}
-
-# Restore SELinux to Enforcing mode if currently Permissive.
-restore_selinux_enforcing() {
-    _cur=$(get_selinux_enforce)
-    log "selinux before restore: $_cur"
-    if [ "$_cur" = "1" ]; then
-        log "selinux already Enforcing"
-        return 0
-    fi
-
-    if command -v setenforce >/dev/null 2>&1; then
-        setenforce 1 2>/dev/null || true
-    fi
-    if [ "$(get_selinux_enforce)" != "1" ] && [ -w /sys/fs/selinux/enforce ]; then
-        printf '1' > /sys/fs/selinux/enforce 2>/dev/null || true
-    fi
-
-    _after=$(get_selinux_enforce)
-    log "selinux after restore: $_after"
-    [ "$_after" = "1" ]
-}
+# SELinux enforcing 已交還 ksu（defer_enforcing），本腳本不再碰。
 
 # Completion signal only (not a log). The Runner polls this marker to finish.
 mark_done() {
@@ -203,24 +187,31 @@ health_report() {
     [ -f /data/adb/ksud ] && _ksud="$(wc -c < /data/adb/ksud)B"
     [ -x /data/adb/ksud ] && _ksud="$_ksud+exec"
     _kd=no
-    for _p in $(ps -A -o PID,NAME 2>/dev/null | awk '$2=="ksud"{print $1}'); do
-        _kd="yes($(cat /proc/$_p/comm 2>/dev/null))"
+    for _p in $(tmo 3 ps -A -o PID,NAME 2>/dev/null | awk '$2=="ksud"{print $1}'); do
+        _kd="yes:$_p"
         break
     done
     _al=none
     [ -f /data/adb/ksu/allowlist ] && _al="$(wc -c < /data/adb/ksu/allowlist)B"
-    _su=$(PATH="$PATH:/data/adb/ksu/bin" sh -c 'su -c id' 2>&1 | head -n1)
+    log "PHASE health/su"
+    _su=$(tmo 5 env PATH="$PATH:/data/adb/ksu/bin" sh -c 'su -c id' 2>&1 | head -n1)
     [ -z "$_su" ] && _su="(no output)"
     _en=$(getenforce 2>/dev/null)
     HEALTH="HEALTH kernel=$_k ksud=$_ksud ksud_running=$_kd allowlist=$_al selinux=${_en:-?}
 HEALTH su_test: $_su
 HEALTH manager=$MGR_PKG"
+    log "$HEALTH"
+    log "HEALTH ps_ksud: $(tmo 3 pidof ksud 2>/dev/null || echo none)"
+    log "HEALTH kernel_msg: $(tmo 5 sh -c "dmesg 2>/dev/null | grep -iE 'kernelsu|ksu' | tail -n 8" | tr '\n' '|')"
+    # dfroot probe 檔第一行是它自己用 kallsyms 讀到的真值（init_task/init_cred/
+    # init_mm/kvo/memstart），用來跟 KSU 印的 kvo 對帳。
+    log "HEALTH dfroot_probe: $(tmo 3 sh -c "head -c 256 /data/local/tmp/dfroot-probe.bin 2>/dev/null | tr -d '\0' | head -n1")"
 }
 
 trap 'mark_done; exit 1' EXIT INT TERM
 
 log "=== deploy-ksu.sh start pid=$$ date=$(date) ==="
-log "DEPLOY_BUILD=offfix49 ksu-ctx-exec safe-redir wait-late-load fallback-am-start restore-selinux fix-done-owner"
+log "DEPLOY_BUILD=5.1.9-slim ksu-ctx-exec wait-late-load pidof-cmdline no-selinux-touch"
 
 # ---- sanity: worker must already be root ------------------------------------
 if [ "$(id -u 2>/dev/null || echo 0)" != "0" ]; then
@@ -231,6 +222,7 @@ if [ "$(id -u 2>/dev/null || echo 1)" != "0" ]; then
     exit 1
 fi
 log "root: uid=0 confirmed"
+log "PHASE manager"
 progress 60
 
 # ---- manager package --------------------------------------------------------
@@ -252,7 +244,10 @@ for f in "$KSUKO" "$KSUD"; do
         exit 1
     fi
 done
-log "payloads present: ksu.ko=$(wc -c < "$KSUKO") ksud=$(wc -c < "$KSUD")"
+_KMD5=$(md5sum "$KSUKO" 2>/dev/null | cut -d' ' -f1)
+log "payloads present: ksu.ko=$(wc -c < "$KSUKO") ksud=$(wc -c < "$KSUD") md5=${_KMD5:-?}"
+# 使用者常常只傳 dmesg：把 ksu.ko 的 md5 也寫進內核日誌，一眼看出符號表有沒有改到。
+echo "dfroot: ksu.ko md5=${_KMD5:-?} release=$(uname -r)" > /dev/kmsg 2>/dev/null
 
 # ---- install ksud under /data/adb -------------------------------------------
 mkdir -p "$ADBDIR/lib" /data/adb/modules 2>/dev/null
@@ -281,21 +276,19 @@ if grep -qE '^(kernelsu|ksu) ' /proc/modules 2>/dev/null; then
     KSU_LOADED=1
     RC=0
 else
-    # 模組 init 在部分機型不返回；最多等 6 秒，fast.path 存在時 0 秒直接跳過。
+    # 模組 init 在部分機型不返回；最多等 6 秒，之後直接看 /proc/modules。
     _wait=60
-    [ -f "$STAGE/fast.path" ] && _wait=0
+    log "PHASE insmod"
     log "insmod start"
     rm -f "$STAGE/insmod.rc"
     ( "$INSMOD" "$KSUKO" spoof_uname=0 ; echo "RC=$?" > "$STAGE/insmod.rc" ) 2>>"$LOG1" &
     _ip=$!
     _it=0
-    while [ "$_wait" != "0" ] && kill -0 "$_ip" 2>/dev/null && [ "$_it" -lt "$_wait" ]; do
+    while kill -0 "$_ip" 2>/dev/null && [ "$_it" -lt "$_wait" ]; do
         sleep 0.1
         _it=$((_it + 1))
     done
-    if [ "$_wait" = "0" ]; then
-        log "insmod fired (fast, no wait)"
-    elif kill -0 "$_ip" 2>/dev/null; then
+    if kill -0 "$_ip" 2>/dev/null; then
         kill -9 "$_ip" 2>/dev/null
         log "insmod no-return >6s, continue"
     else
@@ -312,16 +305,18 @@ else
 fi
 progress 80
 
-# ---- ksud late-load (in u:r:ksu:s0 context, safe /dev/null redir & waited) --
+# ---- ksud late-load (in u:r:ksu:s0 context, pre-created stage logs & waited)
+log "PHASE zygote-env"
 adopt_zygote_env
 
 KSUD_BIN="$KSUD_INSTALL"
 [ -x "$KSUD_BIN" ] || KSUD_BIN="$KSUD"
 
+log "PHASE ksud-spawn"
 run_in_ksu_ctx "$KSUD_BIN" late-load --allow-shell --package-name "$MGR_PKG" >>"$STAGE/ksud.log" 2>&1
 KSUD_RC=$?
-if [ "$KSUD_RC" != "0" ]; then
-    # 舊版 ksud 不認 --allow-shell，退回原本的參數。
+if [ "$KSUD_RC" != "0" ] && grep -qiE 'unexpected argument|unrecognized|unknown.*allow-shell' "$STAGE/ksud.log" 2>/dev/null; then
+    # 僅在舊版 ksud 明確拒認 --allow-shell CLI 參數時退回無該旗標重試，避免其他失敗重複執行 late-load。
     run_in_ksu_ctx "$KSUD_BIN" late-load --package-name "$MGR_PKG" >>"$STAGE/ksud.log" 2>&1
     KSUD_RC=$?
 fi
@@ -343,12 +338,10 @@ log "ksud late-load wait finished (ticks=$_waited)"
 progress 90
 
 # ---- stop stale manager before cold start ----------------------------
+log "PHASE force-stop"
 run_in_ksu_ctx am force-stop "$MGR_PKG" >/dev/null 2>&1 || true
 
-
-# ---- restore SELinux Enforcing if still Permissive --------------------------
-restore_selinux_enforcing || log "WARN: failed to restore SELinux to Enforcing"
-
+log "PHASE health"
 health_report
 if [ "$_k" = "yes" ] || [ "$KSU_LOADED" = "1" ]; then
     RESULT=ok
