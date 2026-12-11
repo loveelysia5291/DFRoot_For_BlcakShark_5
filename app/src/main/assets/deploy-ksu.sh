@@ -1,32 +1,10 @@
 #!/system/bin/sh
-# ==============================================================================
-# DFRoot -> KernelSU late-load deployment (Black Shark 5, SHARK PAR-H0)
-# kernel 4.19.113-perf, non-GKI, RAM-only.
-#
-# Build: offfix49
-#   1. Transitions ksud into u:r:ksu:s0 via /proc/self/attr/exec before exec.
-#   2. Redirects ksud/am output to /dev/null (NOT /data/local/tmp) so SELinux
-#      Enforcing cannot fail shell redirection and skip executing ksud/am.
-#   3. Waits for the daemonized `ksud late-load` process to finish (up to 15s).
-#   4. force-stops the Manager right after late-load; the app's cold start
-#      (getLaunchIntent + CLEAR_TASK, on rc==0) is what actually opens it —
-#      the shell never runs `am start`.
-#   5. Does NOT touch SELinux enforcing: ksu restores it on its own.
-#   6. Restores $DONE_MARKER permissions/owner to match $STAGE in mark_done()
-#      to prevent uninstall code 39 / mkdirs failed on reinstall.
-# ==============================================================================
 
 export PATH=/debug_ramdisk:/system/xbin:/system/bin:/sbin:/vendor/bin
 export SHELL=/system/bin/sh
 
 STAGE=/data/user_de/0/df.root
 
-# ------------------------------------------------------------------------------
-# 脫離 App 的進程樹再幹活。
-# 這支腳本是被 native worker（init 血脈）fork 出來的，native 一 exit，App 就關掉
-# 讀端並讓 worker 收攤；子殼跟著陪葬，日誌永遠停在 native 退出前最後一句。
-# 所以先 setsid + 關掉三個標準流重跑自己，之後的日誌只認檔案，不依賴任何父進程。
-# ------------------------------------------------------------------------------
 if [ "$DFROOT_DETACHED" != "1" ]; then
     export DFROOT_DETACHED=1
     if command -v setsid >/dev/null 2>&1; then
@@ -51,11 +29,8 @@ LOG2=/data/local/tmp/dfroot-deploy.log
 RESULT=failed
 DONE_WRITTEN=0
 
-# 每輪重寫腳本日誌，App 卡住或完成後會讀這些檔
 rm -f "$LOG1" "$LOG2" "$STAGE/ksud.log" 2>/dev/null
 
-# 模組是否已進核：優先用 sysfs（kernfs，不吃 module_mutex）。
-# /proc/modules 在部分機型（陸版 A0）會被 module_mutex 卡住，故一律走 sysfs。
 module_live() {
     [ -d /sys/module/kernelsu ] && return 0
     [ -d /sys/module/ksu ] && return 0
@@ -75,8 +50,6 @@ log() {
     echo "[ksu] $@" 2>/dev/null
 }
 
-# Inherit zygote environ (BOOTCLASSPATH, etc.) so ksud and `am` can run;
-# the root worker otherwise runs with a minimal environment.
 adopt_zygote_env() {
     _z=$(pidof zygote64 zygote 2>/dev/null | awk '{print $1; exit}')
     if [ -z "$_z" ]; then
@@ -96,7 +69,6 @@ adopt_zygote_env() {
     return 0
 }
 
-# Execute a command in u:r:ksu:s0 SELinux domain when permitted.
 run_in_ksu_ctx() {
     (
         if [ -w /proc/self/attr/exec ]; then
@@ -106,7 +78,6 @@ run_in_ksu_ctx() {
     )
 }
 
-# Check whether any daemonized `ksud late-load` process is still running.
 is_late_load_running() {
     for _p in /proc/[0-9]*; do
         [ -r "$_p/cmdline" ] || continue
@@ -120,43 +91,6 @@ is_late_load_running() {
     return 1
 }
 
-# Read current SELinux enforcing state (returns 1 for Enforcing, 0 for Permissive).
-get_selinux_enforce() {
-    if [ -r /sys/fs/selinux/enforce ]; then
-        cat /sys/fs/selinux/enforce 2>/dev/null
-    elif command -v getenforce >/dev/null 2>&1; then
-        case "$(getenforce 2>/dev/null)" in
-            Enforcing|1) echo 1 ;;
-            *) echo 0 ;;
-        esac
-    else
-        echo unknown
-    fi
-}
-
-# Restore SELinux to Enforcing mode if currently Permissive.
-restore_selinux_enforcing() {
-    _cur=$(get_selinux_enforce)
-    log "selinux before restore: $_cur"
-    if [ "$_cur" = "1" ]; then
-        log "selinux already Enforcing"
-        return 0
-    fi
-
-    if command -v setenforce >/dev/null 2>&1; then
-        setenforce 1 2>/dev/null || true
-    fi
-    if [ "$(get_selinux_enforce)" != "1" ] && [ -w /sys/fs/selinux/enforce ]; then
-        printf '1' > /sys/fs/selinux/enforce 2>/dev/null || true
-    fi
-
-    _after=$(get_selinux_enforce)
-    log "selinux after restore: $_after"
-    [ "$_after" = "1" ]
-}
-
-# Fix ownership/permissions of files created by root inside $STAGE so the app
-# can read logs and uninstall never hits error code 39.
 fix_stage_file() {
     _f="$1"
     [ -e "$_f" ] || return 0
@@ -165,7 +99,6 @@ fix_stage_file() {
     [ -n "$_owner" ] && chown "$_owner" "$_f" 2>/dev/null
 }
 
-# Completion signal only (not a log). The Runner polls this marker to finish.
 mark_done() {
     [ "$DONE_WRITTEN" = "1" ] && return 0
     DONE_WRITTEN=1
@@ -181,8 +114,6 @@ mark_done() {
     fix_stage_file "$STAGE/ksud.log"
 }
 
-
-# ---- 部署後自檢：su/授權失敗時一眼看到是哪一環 -------------------------------
 HEALTH=""
 health_report() {
     _k=no
@@ -208,9 +139,8 @@ HEALTH manager=$MGR_PKG"
 trap 'mark_done; exit 1' EXIT INT TERM
 
 log "=== deploy-ksu.sh start pid=$$ date=$(date) ==="
-log "DEPLOY_BUILD=offfix49 ksu-ctx-exec safe-redir wait-late-load no-am-start no-selinux-touch fix-done-owner"
+log "DEPLOY_BUILD=offfix50 ksu-auto-launch zygote-pre-insmod safe-redir wait-15s fix-done-owner"
 
-# ---- sanity: worker must already be root ------------------------------------
 if [ "$(id -u 2>/dev/null || echo 0)" != "0" ]; then
     echo root > /proc/dfroot_su 2>/dev/null
 fi
@@ -221,7 +151,6 @@ fi
 log "root: uid=0 confirmed"
 progress 40
 
-# ---- manager package --------------------------------------------------------
 MGR_PKG=""
 if [ -f "$STAGE/manager.package" ]; then
     MGR_PKG=$(head -n1 "$STAGE/manager.package" 2>/dev/null | tr -d '\r\n ')
@@ -234,7 +163,6 @@ fi
 log "manager package: $MGR_PKG"
 progress 50
 
-# ---- payload presence -------------------------------------------------------
 for f in "$KSUKO" "$KSUD"; do
     if [ ! -f "$f" ]; then
         log "FATAL: staged payload missing: $f"
@@ -243,7 +171,6 @@ for f in "$KSUKO" "$KSUD"; do
 done
 log "payloads present: ksu.ko=$(wc -c < "$KSUKO") ksud=$(wc -c < "$KSUD")"
 
-# ---- install ksud under /data/adb -------------------------------------------
 mkdir -p "$ADBDIR/lib" /data/adb/modules 2>/dev/null
 cp -f "$KSUD" "$KSUD_INSTALL" 2>/dev/null
 chmod 0755 "$KSUD_INSTALL" 2>/dev/null
@@ -253,7 +180,9 @@ chcon u:object_r:system_file:s0 "$KSUD_INSTALL" 2>/dev/null
 log "ksud installed -> $KSUD_INSTALL"
 progress 60
 
-# ---- load the KernelSU module -----------------------------------------------
+adopt_zygote_env
+log "zygote env: BOOTCLASSPATH=${BOOTCLASSPATH:+ok}"
+
 if [ -x /vendor/bin/insmod ]; then
     INSMOD=/vendor/bin/insmod
 elif [ -x /system/bin/insmod ]; then
@@ -262,7 +191,6 @@ else
     INSMOD=insmod
 fi
 
-# 模組在 modinfo 裡註冊的名字是 kernelsu（不是 ksu），兩個都認。
 KSU_LOADED=0
 RC=1
 if module_live; then
@@ -270,7 +198,6 @@ if module_live; then
     KSU_LOADED=1
     RC=0
 else
-    # 模組 init 在部分機型不返回；最多等 6 秒，fast.path 存在時 0 秒直接跳過。
     _wait=60
     [ -f "$STAGE/fast.path" ] && _wait=0
     log "insmod start"
@@ -301,29 +228,26 @@ else
 fi
 progress 75
 
-# ---- ksud late-load (in u:r:ksu:s0 context, safe /dev/null redir & waited) --
-adopt_zygote_env
-
 KSUD_BIN="$KSUD_INSTALL"
 [ -x "$KSUD_BIN" ] || KSUD_BIN="$KSUD"
 
-run_in_ksu_ctx "$KSUD_BIN" late-load --allow-shell --package-name "$MGR_PKG" >>"$STAGE/ksud.log" 2>&1
+log "ksu ctx check: $(run_in_ksu_ctx id -Z 2>/dev/null)"
+
+run_in_ksu_ctx "$KSUD_BIN" late-load --allow-shell --package-name "$MGR_PKG" >/dev/null 2>&1
 KSUD_RC=$?
 if [ "$KSUD_RC" != "0" ]; then
-    # 舊版 ksud 不認 --allow-shell，退回原本的參數。
-    run_in_ksu_ctx "$KSUD_BIN" late-load --package-name "$MGR_PKG" >>"$STAGE/ksud.log" 2>&1
+    run_in_ksu_ctx "$KSUD_BIN" late-load --package-name "$MGR_PKG" >/dev/null 2>&1
     KSUD_RC=$?
 fi
 log "ksud late-load spawn rc=$KSUD_RC"
 
-# ksud late-load calls daemonize(false); wait for the daemonized worker to finish.
 _waited=0
-_max_wait=30
+_max_wait=150
 sleep 0.2
 while is_late_load_running; do
     _waited=$((_waited + 1))
     if [ "$_waited" -ge "$_max_wait" ]; then
-        log "WARN: ksud late-load still running after 3s, continuing"
+        log "WARN: ksud late-load still running after 15s, continuing"
         break
     fi
     sleep 0.1
@@ -331,11 +255,6 @@ done
 log "ksud late-load wait finished (ticks=$_waited)"
 progress 90
 
-# ---- stop stale manager before cold start ----------------------------
-run_in_ksu_ctx am force-stop "$MGR_PKG" >/dev/null 2>&1 || true
-
-
-# ---- self check + completion ------------------------------------------------
 health_report
 if [ "$_k" = "yes" ] || [ "$KSU_LOADED" = "1" ]; then
     RESULT=ok
