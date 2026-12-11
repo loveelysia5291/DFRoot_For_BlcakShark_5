@@ -119,7 +119,8 @@ rm -f "$LOG1" "$STAGE/ksud.log" 2>/dev/null
 trap 'mark_done; exit 1' EXIT INT TERM
 
 log "=== deploy-ksu.sh start pid=$$ date=$(date) ==="
-log "DEPLOY_BUILD=offfix53 ksu-bin-su-handover"
+log "DEPLOY_BUILD=offfix54 ksu-bin-su-file-ctx"
+log "ctx=$(id -Z 2>/dev/null) arg0=$0"
 
 MGR_PKG=""
 [ -f "$STAGE/manager.package" ] && MGR_PKG=$(head -n1 "$STAGE/manager.package" 2>/dev/null | tr -d '\r\n ')
@@ -139,7 +140,13 @@ cp -f "$KSUD" "$KSUD_INSTALL" 2>/dev/null
 chmod 0755 "$KSUD_INSTALL" 2>/dev/null
 chown 0:0 "$KSUD_INSTALL" 2>/dev/null
 chcon u:object_r:system_file:s0 "$KSUD_INSTALL" 2>/dev/null
-[ -e "$KSU_SU" ] || ln -sf "$KSUD_INSTALL" "$KSU_SU" 2>/dev/null
+
+rm -f "$KSU_SU" 2>/dev/null
+cp -f "$KSUD_INSTALL" "$KSU_SU" 2>/dev/null
+chmod 0755 "$KSU_SU" 2>/dev/null
+chown 0:0 "$KSU_SU" 2>/dev/null
+chcon u:object_r:system_file:s0 "$KSU_SU" 2>/dev/null
+sleep 1
 
 INSMOD=insmod
 [ -x /vendor/bin/insmod ] && INSMOD=/vendor/bin/insmod
