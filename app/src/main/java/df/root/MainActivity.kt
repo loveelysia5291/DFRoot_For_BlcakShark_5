@@ -61,7 +61,10 @@ class MainActivity : ComponentActivity(), IReporter, IProgress {
             val runningKernel = System.getProperty("os.version", "")
             val matched = OffsetCatalog.variantsFor(selectedOffsetModel)
                 .firstOrNull { it.kernel == runningKernel }?.id
-            selectedOffsetVersion = matched ?: OffsetCatalog.latestVersionFor(selectedOffsetModel)
+            val fixed = matched ?: OffsetCatalog.latestVersionFor(selectedOffsetModel)
+            selectedOffsetVersion = fixed
+            // 自動修正後要寫回 prefs，否則 UI 顯示新版本、ExploitRunner 仍讀到舊字串。
+            ExploitRunner.setSelectedOffset(this, selectedOffsetModel, fixed)
         }
         deviceSupported = !ExploitRunner.isKernel419() || ExploitRunner.isSupported419Device()
         refreshSuManagers()

@@ -3,6 +3,7 @@ package df.root;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.BroadcastReceiver.PendingResult;
 import android.os.PowerManager;
 import android.util.Log;
 
@@ -26,7 +27,9 @@ public class BootReceiver extends BroadcastReceiver implements IReporter {
         final Context deCtx = context.createDeviceProtectedStorageContext();
         PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
         PowerManager.WakeLock wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dfroot:boot");
-        wl.acquire();
+        // goAsync()：onReceive 返回後仍保留進程優先級，否則開機階段背景執行緒會被直接殺掉。
+        final PendingResult pending = goAsync();
+        wl.acquire(120_000L);   // 上限 2 分鐘：部署逾時 60s，留一倍餘裕，卡死也不會長期耗電
         new Thread(() -> {
             try {
                 int rc = ExploitRunner.run(deCtx, this);
@@ -34,7 +37,11 @@ public class BootReceiver extends BroadcastReceiver implements IReporter {
             } catch (Exception e) {
                 Log.e(TAG, "boot: exploit exception", e);
             } finally {
-                wl.release();
+                try {
+                    wl.release();
+                } catch (Exception ignored) {
+                }
+                pending.finish();
             }
         }, "dfroot-boot").start();
     }
