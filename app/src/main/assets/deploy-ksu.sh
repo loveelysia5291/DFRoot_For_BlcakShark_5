@@ -144,8 +144,8 @@ if ko_has_auto_late_load; then
 fi
 
 # ---- 舊 ko：自己拉 ksud（行為同 5.2.x） -----------------------------------
-# 0.1 秒還原：進 u:r:ksu:s0 後第一件事就 setenforce 1（ko 的 defer 也是 100ms，
-# 兩者在 0.1 秒內同時把人拉回 Enforcing，誰先到都一樣）。
+# 0.5 秒還原：late-load 完成（ksud 返回）之後再等 0.5 秒才 setenforce 1。
+# 還原只在這裡做一次；ko 帶 defer_enforcing=1，內核側不翻 Enforcing。
 log "ko: no auto_late_load -> userspace late-load path"
 _own=$(stat -c %u:%g "$STAGE" 2>/dev/null)
 : > "$DONE_MARKER" 2>/dev/null || true
@@ -164,8 +164,7 @@ if ! pidof ksud >/dev/null 2>&1; then
     run_in_ksu_ctx sh -c '
         L="$1"; M="$2"; K="$3"; P="$4"; D="$5"; O="$6"
         say() { echo "$@" >> "$L" 2>/dev/null || echo "$@" >> "$M" 2>/dev/null; }
-        setenforce 1 2>/dev/null || printf 1 > /sys/fs/selinux/enforce 2>/dev/null
-        say "[ctx] enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) cur=$(cat /proc/self/attr/current 2>/dev/null)"
+        say "[ctx] cur=$(cat /proc/self/attr/current 2>/dev/null)"
         "$K" late-load --package-name "$P" </dev/null >> "$M" 2>&1
         RC=$?
         say "[ctx] ksud late-load rc=$RC"
@@ -177,6 +176,9 @@ if ! pidof ksud >/dev/null 2>&1; then
         fi
         [ -n "$O" ] && chown "$O" "$D" 2>/dev/null
         chmod 0666 "$D" 2>/dev/null
+        sleep 0.5
+        setenforce 1 2>/dev/null || printf 1 > /sys/fs/selinux/enforce 2>/dev/null
+        say "[ctx] enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) (+0.5s after late-load)"
     ' sh "$LOG1" "$LOG2" "$KSUD_INSTALL" "$MGR_PKG" "$DONE_MARKER" "$_own" &
 fi
 _i=0
