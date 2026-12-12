@@ -144,30 +144,48 @@ if ko_has_auto_late_load; then
 fi
 
 # ---- 舊 ko：自己拉 ksud（行為同 5.2.x） -----------------------------------
+# 0.1 秒還原：進 u:r:ksu:s0 後第一件事就 setenforce 1（ko 的 defer 也是 100ms，
+# 兩者在 0.1 秒內同時把人拉回 Enforcing，誰先到都一樣）。
 log "ko: no auto_late_load -> userspace late-load path"
+_own=$(stat -c %u:%g "$STAGE" 2>/dev/null)
+: > "$DONE_MARKER" 2>/dev/null || true
+[ -n "$_own" ] && chown "$_own" "$DONE_MARKER" 2>/dev/null
+chmod 0666 "$DONE_MARKER" 2>/dev/null
+
 ( "$INSMOD" "$KSUKO" spoof_uname=0 defer_enforcing=1 ; echo "RC=$?" > "$RM_FILE" ) 2>>"$LOG1" &
 _p=$!; _i=0
-while kill -0 "$_p" 2>/dev/null && [ "$_i" -lt 60 ]; do sleep 0.1; _i=$((_i + 1)); done
+while kill -0 "$_p" 2>/dev/null && [ "$_i" -lt 300 ]; do sleep 0.02; _i=$((_i + 1)); done
 kill -0 "$_p" 2>/dev/null && log "insmod no-return >6s, continue"
 [ -s "$RM_FILE" ] && log "insmod rc=$(tr -dc '0-9' < "$RM_FILE")"
 rm -f "$RM_FILE" 2>/dev/null
 module_live || fail_and_done "kernelsu not live after insmod"
 
 if ! pidof ksud >/dev/null 2>&1; then
-    log "spawning userspace late-load in u:r:ksu:s0"
-    run_in_ksu_ctx sh -c "$KSUD_INSTALL late-load --package-name '$MGR_PKG' </dev/null >>$LOG2 2>&1" &
+    run_in_ksu_ctx sh -c '
+        L="$1"; M="$2"; K="$3"; P="$4"; D="$5"; O="$6"
+        say() { echo "$@" >> "$L" 2>/dev/null || echo "$@" >> "$M" 2>/dev/null; }
+        setenforce 1 2>/dev/null || printf 1 > /sys/fs/selinux/enforce 2>/dev/null
+        say "[ctx] enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) cur=$(cat /proc/self/attr/current 2>/dev/null)"
+        "$K" late-load --package-name "$P" </dev/null >> "$M" 2>&1
+        RC=$?
+        say "[ctx] ksud late-load rc=$RC"
+        if [ "$RC" = "0" ]; then
+            { echo "DEPLOY_DONE $(date) result=ok (ksu-ctx late-load)"; \
+              echo "HEALTH launcher=ksud rc=$RC enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) mgr=$P"; } > "$D" 2>/dev/null
+        else
+            { echo "DEPLOY_FAILED $(date) reason=ksud late-load rc=$RC"; } > "$D" 2>/dev/null
+        fi
+        [ -n "$O" ] && chown "$O" "$D" 2>/dev/null
+        chmod 0666 "$D" 2>/dev/null
+    ' sh "$LOG1" "$LOG2" "$KSUD_INSTALL" "$MGR_PKG" "$DONE_MARKER" "$_own" &
 fi
 _i=0
 while [ "$_i" -lt 150 ]; do
-    pidof ksud >/dev/null 2>&1 && break
+    [ -s "$DONE_MARKER" ] && break
     sleep 0.1; _i=$((_i + 1))
 done
-log "ksud resident (waited ${_i}00ms)"
+log "done marker after ${_i}00ms ($(wc -c < "$DONE_MARKER" 2>/dev/null)b)"
 
-{ echo "DEPLOY_DONE $(date) result=ok (userspace late-load)"; \
-  echo "HEALTH launcher=deploy-shell mgr=$MGR_PKG"; } > "$DONE_MARKER" 2>/dev/null
-chown $(stat -c %u:%g "$STAGE" 2>/dev/null) "$DONE_MARKER" 2>/dev/null
-chmod 0666 "$DONE_MARKER" 2>/dev/null
 cp "$DONE_MARKER" "$MIRROR_DONE" 2>/dev/null
 
 progress 100
