@@ -2,17 +2,15 @@
 # ==============================================================================
 # DFRoot -> KernelSU late-load 注入（Black Shark 5/4，4.19 non-GKI，RAM-only）
 #
-# 分工（ksu.ko auto_late_load 版）：
-#   本腳本只做搬運 + 載入：準備 /data/adb/ksud、md5 比對、insmod 帶參數，然後退出。
-#   ksud late-load 由內核在 kernelsu_init() 收尾時以 call_usermodehelper 拉起，
-#   子進程出生即 ksu_cred + u:r:ksu:s0（不受 toolbox 域與 Enforcing 影響），
-#   官方 ksud 自己掛模組、跑腳本、拉起管理器，並由 helper 落盤 deploy.done。
+# 流程（單一路徑，不再有 auto_late_load 分支）：
+#   搬運 ksud 到 /data/adb/ksud 並比對 md5 -> insmod spoof_uname=0 defer_enforcing=1
+#   -> 整支腳本 exec 進 u:r:ksu:s0 -> setenforce 1 -> ksud late-load
+#   -> 寫 deploy.done（含 HEALTH）-> 失敗則退回 Permissive 方便重試。
+#   exec 後沒有外層 toolbox 殘留，轉強制後不會再有「寫不了日誌、輪詢空轉」。
 #
-# 舊 ko（未含 auto_late_load 參數）自動退回使用者空間路徑：
-#   insmod spoof_uname=0 defer_enforcing=1，然後整個腳本本體 exec 進 u:r:ksu:s0
-#   （不留外層 toolbox）跑 ksud late-load；late-load 返回後 0.5 秒才 setenforce 1。
-#   日誌只走 stdout + /dev/kmsg（dmesg），不落地；$STAGE 只寫 App 預建的
-#   deploy.done，su 不在 user_de 內新建任何 inode（卸載即可清乾淨）。
+# 日誌只走 stdout + /dev/kmsg（dmesg | grep -E '\[ksu\]|\[ctx\]'），不落地；
+# $STAGE 只寫 App 預建的 deploy.done，su 不在 user_de 內新建任何 inode
+# （卸載即可清乾淨）。
 # ==============================================================================
 
 export PATH=/debug_ramdisk:/system/xbin:/system/bin:/sbin:/vendor/bin
@@ -41,6 +39,7 @@ trap '' PIPE HUP
 # 產生任何檔案。$STAGE 只寫 App 自己預建的 deploy.done，su 不新建 inode，
 # 這樣 App 卸載時整個目錄會被清乾淨。
 KMSG=/dev/kmsg
+_own=$(stat -c %u:%g "$STAGE" 2>/dev/null)
 log() {
     echo "[ksu] $@" 2>/dev/null
     [ -w "$KMSG" ] && printf '[ksu] %s\n' "$@" > "$KMSG" 2>/dev/null
@@ -54,20 +53,6 @@ module_live() {
     return 1
 }
 
-# ko 是否支援注入層參數 auto_late_load（5.4 起的 ko 才有；字串判定，不靠計時）
-ko_has_auto_late_load() {
-    [ -r "$KSUKO" ] || return 1
-    tr -c '[:print:]' '\n' < "$KSUKO" 2>/dev/null | grep -q 'auto_late_load' 2>/dev/null
-}
-
-# 只往 App 預建的 inode 寫；不存在就不建（避免 su 在 user_de 留檔案）
-done_write() {
-    [ -e "$DONE_MARKER" ] || { log "warn: deploy.done missing, skip marker ($1)"; return 0; }
-    printf '%s\n' "$1" "$2" > "$DONE_MARKER" 2>/dev/null
-    [ -n "$_own" ] && chown "$_own" "$DONE_MARKER" 2>/dev/null
-    chmod 0666 "$DONE_MARKER" 2>/dev/null
-}
-
 fail_and_done() {
     log "ERROR: $1"
     done_write "DEPLOY_FAILED $(date) reason=$1" "HEALTH state=failed stage=pre-insmod"
@@ -76,7 +61,7 @@ fail_and_done() {
 }
 
 log "=== deploy-ksu.sh start pid=$$ date=$(date) ==="
-log "DEPLOY_BUILD=5.4.16 exec-domain late-load, kmsg-only logs, no user_de writes beyond deploy.done"
+log "DEPLOY_BUILD=6.0.1 exec-domain, enforce-before-late-load, kmsg-only logs"
 
 # ---- root ----------------------------------------------------------------
 [ "$(id -u 2>/dev/null || echo 1)" != "0" ] && echo root > /proc/dfroot_su 2>/dev/null
@@ -120,30 +105,17 @@ else INSMOD=insmod; fi
 # 輸出直接進 /dev/kmsg（dmesg 看得到，不落地）。
 if module_live; then
     log "kernelsu already live (RAM-only, reboot to replace ko)"
+    done_write "DEPLOY_DONE $(date) result=ok (already live, no insmod)" \
+              "HEALTH launcher=none stage=reentry"
     progress 100
     exit 0
 fi
 
-if ko_has_auto_late_load; then
-    log "ko: auto_late_load supported -> kernel spawns ksud"
-    "$INSMOD" "$KSUKO" spoof_uname=0 auto_late_load=1 mgr_pkg="$MGR_PKG" >/dev/kmsg 2>&1 &
-    _p=$!; _i=0
-    while kill -0 "$_p" 2>/dev/null && [ "$_i" -lt 60 ]; do sleep 0.1; _i=$((_i + 1)); done
-    if kill -0 "$_p" 2>/dev/null; then
-        log "insmod no-return >6s (init still running; kernel side owns the rest)"
-    else
-        wait "$_p"; log "insmod rc=$?"
-    fi
-    module_live || fail_and_done "kernelsu not live after insmod"
-    log "kernelsu live; deploy.done is written by ksu.ko helper"
-    progress 90
-    exit 0
-fi
-
-# ---- 舊 ko：自己拉 ksud（行為同 5.2.x） -----------------------------------
-# insmod 帶 defer_enforcing=1，內核側不翻 Enforcing；還原由本腳本在
-# late-load 完成後 0.5 秒做（只做一次）。
-log "ko: no auto_late_load -> userspace late-load path"
+# ---- userspace late-load ------------------------------------------------
+# insmod 帶 defer_enforcing=1，內核側不翻 Enforcing；本腳本在切進 u:r:ksu:s0
+# 後、跑 ksud late-load 之前就把 SELinux 轉回 Enforcing（整個 late-load 都在
+# 強制模式下完成，與原生 GKI KernelSU 一致）。
+log "ko: userspace late-load path"
 
 "$INSMOD" "$KSUKO" spoof_uname=0 defer_enforcing=1 >/dev/kmsg 2>&1 &
 _p=$!; _i=0
@@ -171,7 +143,29 @@ exec /system/bin/sh -c '
         [ -w /dev/kmsg ] && printf "[ksu] %s\n" "$*" > /dev/kmsg 2>/dev/null
         return 0
     }
-    say "cur=$(cat /proc/self/attr/current 2>/dev/null) insmod done, late-load start"
+    say "cur=$(cat /proc/self/attr/current 2>/dev/null) insmod done"
+    # ksud 內部會用 am 拉起管理器；脫離 App 進程後要補回 zygote 的執行環境，
+    # 只挑必要變數（BOOTCLASSPATH 等），不整個繼承。
+    _zp=$(pidof zygote64 2>/dev/null || pidof zygote 2>/dev/null)
+    if [ -n "$_zp" ] && [ -r "/proc/$_zp/environ" ]; then
+        _env=$(tr "\000" "\n" < "/proc/$_zp/environ" 2>/dev/null)
+        _ifs=$IFS; IFS="
+"
+        for _kv in $_env; do
+            case "${_kv%%=*}" in
+                BOOTCLASSPATH|DEX2OATBOOTCLASSPATH|ANDROID_ROOT|ANDROID_DATA|ANDROID_RUNTIME_ROOT|ANDROID_TZDATA_ROOT|ANDROID_ART_ROOT|ANDROID_I18N_ROOT|ANDROID_ASSETS|ANDROID_STORAGE|EXTERNAL_STORAGE|ASEC_MOUNTPOINT)
+                    export "$_kv" ;;
+            esac
+        done
+        IFS=$_ifs
+        say "env: bootclasspath $(echo "$BOOTCLASSPATH" | cut -c1-40)..."
+    else
+        say "env: zygote environ unavailable, using inherited env"
+    fi
+    # 先回 Enforcing，再跑 late-load：整個 late-load 都在強制模式下完成，
+    # HEALTH 記錄的 enforce=1 才是真的。
+    setenforce 1 2>/dev/null || printf 1 > /sys/fs/selinux/enforce 2>/dev/null
+    say "enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) before late-load"
     exec 3>/dev/kmsg 2>/dev/null || exec 3>/dev/null
     if pidof ksud >/dev/null 2>&1; then
         RC=0
@@ -195,10 +189,11 @@ exec /system/bin/sh -c '
     else
         say "warn: deploy.done missing, marker skipped"
     fi
-    say "enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) before flip"
-    # late-load 完成後 0.5 秒才回 Enforcing：太早翻會讓 ksud 掛模組半途被擋。
-    sleep 0.5
-    setenforce 1 2>/dev/null || printf 1 > /sys/fs/selinux/enforce 2>/dev/null
-    say "enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) cur=$(cat /proc/self/attr/current 2>/dev/null) (+0.5s after late-load)"
+    if [ "$RC" != "0" ]; then
+        # 失敗就退回 Permissive，讓使用者能直接再試一次注入。
+        setenforce 0 2>/dev/null || printf 0 > /sys/fs/selinux/enforce 2>/dev/null
+        say "late-load failed, enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) restored permissive"
+    fi
+    say "enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) cur=$(cat /proc/self/attr/current 2>/dev/null) done"
     exit 0
 ' sh "$KSUD_INSTALL" "$MGR_PKG" "$DONE_MARKER" "$_own"
