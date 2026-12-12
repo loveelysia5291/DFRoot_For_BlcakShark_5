@@ -45,8 +45,8 @@ android {
         applicationId = "df.root"
         minSdk = 31
         targetSdk = 37
-        versionCode = 519
-        versionName = "5.1.9-slim"
+        versionCode = 600
+        versionName = "6.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -87,10 +87,7 @@ android {
         }
 
         release {
-            // 有 signing.properties 就用你自己的 key，沒有就退回版控內的
-            // debug keystore（與舊版 DFRoot 同憑證，可直接覆蓋安裝）。
-            // 少了這個 else，assembleRelease 只會產出 app-release-unsigned.apk，
-            // 那種檔案裝不起來，CI 也沒東西可以掛上 release。
+            
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {
