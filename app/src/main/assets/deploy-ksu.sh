@@ -142,7 +142,7 @@ module_live || fail_and_done "kernelsu not live after insmod"
 log "ko: userspace late-load path -> exec into u:r:ksu:s0 (no outer shell)"
 _own=$(stat -c %u:%g "$STAGE" 2>/dev/null)
 
-printf 'u:r:ksu:s0' > /proc/self/attr/exec 2>/dev/null || log "warn: attr/exec not writable, staying in current domain"
+echo -n 'u:r:ksu:s0' > /proc/self/attr/exec 2>/dev/null || log "warn: attr/exec not writable, staying in current domain"
 
 exec /system/bin/sh -c '
     K="$1"; P="$2"; D="$3"; O="$4"
