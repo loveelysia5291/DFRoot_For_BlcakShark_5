@@ -53,6 +53,14 @@ module_live() {
     return 1
 }
 
+# 只往 App 預建的 inode 寫；不存在就不建（避免 su 在 user_de 留檔案）
+done_write() {
+    [ -e "$DONE_MARKER" ] || { log "warn: deploy.done missing, skip marker ($1)"; return 0; }
+    printf '%s\n' "$1" "$2" > "$DONE_MARKER" 2>/dev/null
+    [ -n "$_own" ] && chown "$_own" "$DONE_MARKER" 2>/dev/null
+    chmod 0666 "$DONE_MARKER" 2>/dev/null
+}
+
 fail_and_done() {
     log "ERROR: $1"
     done_write "DEPLOY_FAILED $(date) reason=$1" "HEALTH state=failed stage=pre-insmod"
@@ -61,7 +69,7 @@ fail_and_done() {
 }
 
 log "=== deploy-ksu.sh start pid=$$ date=$(date) ==="
-log "DEPLOY_BUILD=6.0.1 exec-domain, enforce-before-late-load, kmsg-only logs"
+log "DEPLOY_BUILD=6.0.2 exec-domain, enforce only after cur check, kmsg-only logs"
 
 # ---- root ----------------------------------------------------------------
 [ "$(id -u 2>/dev/null || echo 1)" != "0" ] && echo root > /proc/dfroot_su 2>/dev/null
@@ -143,10 +151,24 @@ exec /system/bin/sh -c '
         [ -w /dev/kmsg ] && printf "[ksu] %s\n" "$*" > /dev/kmsg 2>/dev/null
         return 0
     }
-    say "cur=$(cat /proc/self/attr/current 2>/dev/null) insmod done"
-    # ksud 內部會用 am 拉起管理器；脫離 App 進程後要補回 zygote 的執行環境，
-    # 只挑必要變數（BOOTCLASSPATH 等），不整個繼承。
+    cur_ctx() { cat /proc/self/attr/current 2>/dev/null; }
+    # setenforce 統一入口：失敗訊息進 dmesg，並回報實際 enforce 值
+    enf() {
+        setenforce "$1" >/dev/null 2>/dev/null
+        _e=$(cat /sys/fs/selinux/enforce 2>/dev/null)
+        if [ "$_e" != "$1" ]; then
+            say "setenforce $1 rejected (enforce=$_e), writing sysfs directly"
+            printf "$1" > /sys/fs/selinux/enforce 2>/dev/null
+            _e=$(cat /sys/fs/selinux/enforce 2>/dev/null)
+        fi
+        say "enforce=$_e (want $1) cur=$(cur_ctx)"
+        return 0
+    }
+    say "start cur=$(cur_ctx) insmod done"
+
+    # ksud 內部會用 am 拉起管理器；脫離 App 進程後補回 zygote 的執行環境。
     _zp=$(pidof zygote64 2>/dev/null || pidof zygote 2>/dev/null)
+    _zp=$(echo $_zp | cut -d" " -f1)   # pidof 可能回多個 pid，只取第一個
     if [ -n "$_zp" ] && [ -r "/proc/$_zp/environ" ]; then
         _env=$(tr "\000" "\n" < "/proc/$_zp/environ" 2>/dev/null)
         _ifs=$IFS; IFS="
@@ -158,23 +180,30 @@ exec /system/bin/sh -c '
             esac
         done
         IFS=$_ifs
-        say "env: bootclasspath $(echo "$BOOTCLASSPATH" | cut -c1-40)..."
+        say "env: zygote=$_zp bootclasspath=$(echo "$BOOTCLASSPATH" | cut -c1-40)..."
     else
-        say "env: zygote environ unavailable, using inherited env"
+        say "env: zygote pid=[$_zp] environ unavailable, keep inherited env"
     fi
-    # 先回 Enforcing，再跑 late-load：整個 late-load 都在強制模式下完成，
-    # HEALTH 記錄的 enforce=1 才是真的。
-    setenforce 1 2>/dev/null || printf 1 > /sys/fs/selinux/enforce 2>/dev/null
-    say "enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) before late-load"
+
+    # 只有確認已在 u:r:ksu:s0 才敢先翻 Enforcing；否則先完成 late-load 與
+    # 落盤，最後才翻（不然一翻強制，ksud 與寫檔全被擋）。
+    _in_ksu=0
+    case "$(cur_ctx)" in
+        u:r:ksu:s0*) _in_ksu=1 ;;
+    esac
+    if [ "$_in_ksu" = "1" ]; then
+        enf 1
+    else
+        say "cur is not u:r:ksu:s0, enforcing will be restored AFTER late-load"
+    fi
+
     exec 3>/dev/kmsg 2>/dev/null || exec 3>/dev/null
-    if pidof ksud >/dev/null 2>&1; then
-        RC=0
-        say "ksud already running, skip late-load"
-    else
-        "$K" late-load --package-name "$P" </dev/null >&3 2>&3
-        RC=$?
-        say "ksud late-load rc=$RC"
-    fi
+    # 不因 pidof ksud 命中就跳過：late-load 本身負責 Step 14 拉管理器，
+    # 只在真的失敗時才記錯誤。
+    "$K" late-load --package-name "$P" </dev/null >&3 2>&3
+    RC=$?
+    say "ksud late-load rc=$RC"
+
     # 結果只寫進 App 預建的 deploy.done（不新建 inode，卸載可清乾淨）
     if [ -e "$D" ]; then
         if [ "$RC" = "0" ]; then
@@ -189,11 +218,15 @@ exec /system/bin/sh -c '
     else
         say "warn: deploy.done missing, marker skipped"
     fi
+
     if [ "$RC" != "0" ]; then
-        # 失敗就退回 Permissive，讓使用者能直接再試一次注入。
-        setenforce 0 2>/dev/null || printf 0 > /sys/fs/selinux/enforce 2>/dev/null
-        say "late-load failed, enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) restored permissive"
+        # 失敗退回 Permissive，讓使用者能直接再試一次注入。
+        enf 0
+        say "late-load failed, permissive restored"
+    elif [ "$_in_ksu" != "1" ]; then
+        # 沒切進 ksu 域：現在才翻強制（deploy.done 已落盤）
+        enf 1
     fi
-    say "enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) cur=$(cat /proc/self/attr/current 2>/dev/null) done"
+    say "done enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) cur=$(cur_ctx)"
     exit 0
 ' sh "$KSUD_INSTALL" "$MGR_PKG" "$DONE_MARKER" "$_own"
